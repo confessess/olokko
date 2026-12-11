@@ -7,4 +7,4 @@ Build/
 *.user
 *.vcxproj.user
 .ninja_log
-.ninja_deps
+.ninja_deps.wrangler/
