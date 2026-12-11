@@ -113,6 +113,23 @@ namespace {
         "0b7e469fb09f9c6b76af7dc7b0648b793753176bbf97852d15604ee4ee538e71",
     };
 
+    constexpr wchar_t kGateHost[] = L"dusk-api.duskdev.workers.dev";
+    constexpr int kHeartbeatSec = 300;
+    constexpr int kMaxMisses = 3;
+
+    std::atomic<long long> g_Gate_Remaining{ 0 };
+    std::atomic<unsigned long long> g_Gate_Baseline{ 0 };
+    std::atomic<bool> g_Gate_Dead{ false };
+
+    std::wstring Gate_Wide(const std::string& s)
+    {
+        if (s.empty()) return {};
+        const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+        std::wstring out(n > 1 ? n - 1 : 0, L'\0');
+        if (n > 1) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, out.data(), n);
+        return out;
+    }
+
     bool Gate_IsDev(const std::string& hwid)
     {
         for (const char* d : kDevHwid)
@@ -249,10 +266,144 @@ namespace {
         ExitProcess(1);
     }
 
+    // Monotonic seconds left. Wall clock cannot extend this.
+    long long Gate_Left()
+    {
+        const long long base = (long long)g_Gate_Remaining.load(std::memory_order_relaxed);
+        const unsigned long long since = GetTickCount64() - g_Gate_Baseline.load(std::memory_order_relaxed);
+        return base - (long long)(since / 1000ull);
+    }
+
+    void Gate_SetLeft(long long secs)
+    {
+        g_Gate_Baseline.store(GetTickCount64(), std::memory_order_relaxed);
+        g_Gate_Remaining.store(secs, std::memory_order_relaxed);
+    }
+
+    bool Gate_Post(const std::wstring& path, const std::string& bearer, int& status, std::string& resp)
+    {
+        status = 0;
+        HINTERNET net = WinHttpOpen(L"dusk-module/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!net) return false;
+
+        DWORD prot = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        WinHttpSetOption(net, WINHTTP_OPTION_SECURE_PROTOCOLS, &prot, sizeof(prot));
+        WinHttpSetTimeouts(net, 4000, 4000, 8000, 8000);
+
+        HINTERNET con = WinHttpConnect(net, kGateHost, INTERNET_DEFAULT_HTTPS_PORT, 0);
+        if (!con) { WinHttpCloseHandle(net); return false; }
+
+        HINTERNET req = WinHttpOpenRequest(con, L"POST", path.c_str(), nullptr,
+            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+        if (!req)
+        {
+            WinHttpCloseHandle(con);
+            WinHttpCloseHandle(net);
+            return false;
+        }
+
+        const std::wstring hdr =
+            L"content-type: application/json\r\nAuthorization: Bearer " +
+            Gate_Wide(bearer) + L"\r\n";
+        const char body[] = "{}";
+
+        bool ok = WinHttpSendRequest(req, hdr.c_str(), (DWORD)-1L,
+            (LPVOID)body, (DWORD)(sizeof(body) - 1), (DWORD)(sizeof(body) - 1), 0) &&
+            WinHttpReceiveResponse(req, nullptr);
+
+        if (ok)
+        {
+            DWORD len = sizeof(status);
+            WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_HEADER_NAME_BY_INDEX, &status, &len, WINHTTP_NO_HEADER_INDEX);
+
+            for (;;)
+            {
+                DWORD av = 0;
+                if (!WinHttpQueryDataAvailable(req, &av) || !av) break;
+                if (resp.size() + av > 8192) break;
+                const size_t at = resp.size();
+                resp.resize(at + av);
+                DWORD rd = 0;
+                if (!WinHttpReadData(req, resp.data() + at, av, &rd))
+                {
+                    resp.resize(at);
+                    break;
+                }
+                resp.resize(at + rd);
+            }
+        }
+
+        WinHttpCloseHandle(req);
+        WinHttpCloseHandle(con);
+        WinHttpCloseHandle(net);
+        return ok;
+    }
+
+    void Gate_Heartbeat(std::string token)
+    {
+        int misses = 0;
+        for (;;)
+        {
+            for (int i = 0; i < kHeartbeatSec * 10 && !g_Gate_Dead.load(); ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (g_Gate_Dead.load()) return;
+
+            int status = 0;
+            std::string body;
+            const bool sent = Gate_Post(L"/v1/session", token, status, body);
+
+            if (sent && status == 200 && body.find("\"ok\":true") != std::string::npos)
+            {
+                const size_t p = body.find("\"exp\":");
+                if (p != std::string::npos)
+                {
+                    const long long exp = std::atoll(body.c_str() + p + 6);
+                    const long long now = (long long)std::time(nullptr);
+                    if (exp > now) Gate_SetLeft(exp - now);
+                }
+                misses = 0;
+                continue;
+            }
+
+            if (sent && status == 401)
+            {
+                g_Gate_Dead.store(true);
+                return;
+            }
+
+            if (++misses >= kMaxMisses)
+            {
+                g_Gate_Dead.store(true);
+                return;
+            }
+        }
+    }
+
+    void Gate_Watchdog()
+    {
+        for (;;)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            if (Gate_Left() > 0 && !g_Gate_Dead.load()) continue;
+
+            MessageBoxA(nullptr,
+                "Session ended. Open Dusk Launcher to start again.",
+                "dusk", MB_OK | MB_ICONWARNING);
+            ExitProcess(0);
+        }
+    }
+
     bool Loader_Gate()
     {
         const std::string self = Gate_Hwid();
-        if (Gate_IsDev(self)) return true;
+
+        if (Gate_IsDev(self))
+        {
+            Gate_SetLeft(60LL * 60 * 24 * 365);
+            return true;
+        }
 
         const std::wstring path = Gate_OwnDir() + L"\\.token";
 
@@ -330,6 +481,12 @@ namespace {
 
         if (!valid)
             Gate_Fail("Session signature invalid. Open Dusk Launcher again.");
+
+        // Signed and bound: arm the monotonic deadline before anything runs.
+        Gate_SetLeft(deadline - now);
+
+        std::thread(Gate_Heartbeat, key + "|" + hwid + "|" + nonce + "|" + exp + "|" + part[4]).detach();
+        std::thread(Gate_Watchdog).detach();
 
         return true;
     }

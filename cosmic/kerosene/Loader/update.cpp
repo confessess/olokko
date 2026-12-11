@@ -83,7 +83,8 @@ namespace {
             return connect != nullptr;
         }
 
-        HINTERNET Send(const std::wstring& path, DWORD& status, std::wstring& finalUrl)
+        HINTERNET Send(const std::wstring& path, DWORD& status, std::wstring& finalUrl,
+            const std::wstring& bearer = {})
         {
             HINTERNET req = WinHttpOpenRequest(connect, L"GET", path.c_str(), nullptr,
                 WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
@@ -93,7 +94,13 @@ namespace {
             DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
             WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy));
 
-            if (!WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0) ||
+            std::wstring headers;
+            if (!bearer.empty())
+                headers = L"Authorization: Bearer " + bearer + L"\r\n";
+
+            if (!WinHttpSendRequest(req,
+                headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(),
+                headers.empty() ? 0 : (DWORD)-1L, nullptr, 0, 0, 0) ||
                 !WinHttpReceiveResponse(req, nullptr))
             {
                 WinHttpCloseHandle(req);
@@ -307,7 +314,7 @@ std::wstring upd::InstallAndLaunch(const Release& rel, const std::string& key,
         {
             DWORD status = 0;
             std::wstring finalUrl;
-            HINTERNET req = http.Send(L"/v1/package?key=" + Widen(key), status, finalUrl);
+            HINTERNET req = http.Send(L"/v1/package", status, finalUrl, Widen(token));
             if (!req) return L"Download failed";
             if (status != 200) { WinHttpCloseHandle(req); return L"Download failed"; }
             bool ok = ReadAll(req, zip, &progress);

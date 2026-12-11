@@ -16,7 +16,7 @@ async function signingKey(env) {
 function json(obj, status = 200) {
   return new Response(JSON.stringify(obj), {
     status,
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
   });
 }
 
@@ -27,15 +27,54 @@ function b64(bytes) {
   return btoa(s);
 }
 
-async function gatedBlob(env, url, keyName) {
-  const k = String(url.searchParams.get('key') || '').trim();
-  if (!k) return json({ ok: false, err: 'key' }, 401);
+// --- rate limiting -------------------------------------------------------
+const WINDOW = 60;
+const LIMIT_KEY = 10;
+const LIMIT_IP = 30;
+
+async function bump(env, bucket, limit, now) {
+  const w = Math.floor(now / WINDOW);
+  const row = await env.dusk.prepare(
+    `INSERT INTO throttle (bucket, window_start, hits) VALUES (?, ?, 1)
+     ON CONFLICT(bucket, window_start) DO UPDATE SET hits = hits + 1
+     RETURNING hits`).bind(bucket, w).first();
+  return (row?.hits ?? 0) > limit;
+}
+
+function sweep(env, ctx, now) {
+  if (Math.random() > 0.02) return;
+  const cutoff = Math.floor(now / WINDOW) - 60;
+  ctx.waitUntil(
+    env.dusk.prepare('DELETE FROM throttle WHERE window_start < ?').bind(cutoff).run()
+      .catch(() => {}));
+}
+
+// --- key gate ------------------------------------------------------------
+function keyFrom(request, url) {
+  const auth = request.headers.get('Authorization') || '';
+  if (auth.startsWith('Bearer ')) {
+    const parts = auth.slice(7).trim().split('|');
+    if (parts.length === 5 && parts[0]) return parts[0];
+  }
+  return (url.searchParams.get('key') || '').trim();
+}
+
+async function gate(request, env, url) {
+  const k = keyFrom(request, url);
+  if (!k || k.length > 64) return { resp: json({ ok: false, err: 'key' }, 401) };
 
   const now = Math.floor(Date.now() / 1000);
   const row = await env.dusk.prepare(
     'SELECT expires_at, revoked FROM keys WHERE key = ?').bind(k).first();
   if (!row || row.revoked || row.expires_at < now)
-    return json({ ok: false, err: 'denied' }, 401);
+    return { resp: json({ ok: false, err: 'denied' }, 401) };
+
+  return { key: k };
+}
+
+async function gatedBlob(request, env, url, keyName) {
+  const g = await gate(request, env, url);
+  if (g.resp) return g.resp;
 
   const bytes = await env.LAUNCHER.get(keyName, 'arrayBuffer');
   if (!bytes) return json({ ok: false, err: 'missing' }, 404);
@@ -67,7 +106,8 @@ async function resolveUser(env, id) {
     return { id, name: '', avatar: null };
   }
 }
-async function validate(request, env) {
+
+async function validate(request, env, ctx) {
   let body;
   try { body = await request.json(); }
   catch { return json({ ok: false, err: 'bad json' }, 400); }
@@ -76,15 +116,24 @@ async function validate(request, env) {
   const hwid = String(body.hwid || '').trim();
   const nonce = String(body.nonce || '').trim();
   if (!key || !hwid || !nonce) return json({ ok: false, err: 'missing fields' }, 400);
+  if (key.length > 64 || hwid.length > 128 || nonce.length > 64)
+    return json({ ok: false, err: 'bad fields' }, 400);
 
-  const row = await env.dusk
-    .prepare('SELECT key, hwid, expires_at, revoked, owner_id FROM keys WHERE key = ?')
+  const now = Math.floor(Date.now() / 1000);
+
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+  if (await bump(env, `i:${ip}`, LIMIT_IP, now))
+    return json({ ok: false, err: 'rate limited' }, 429);
+  if (await bump(env, `k:${key}`, LIMIT_KEY, now))
+    return json({ ok: false, err: 'rate limited' }, 429);
+  sweep(env, ctx, now);
+
+  const row = await env.dusk.prepare(
+    'SELECT key, hwid, expires_at, revoked, owner_id FROM keys WHERE key = ?')
     .bind(key).first();
 
   if (!row) return json({ ok: false, err: 'unknown key' });
   if (row.revoked) return json({ ok: false, err: 'revoked' });
-
-  const now = Math.floor(Date.now() / 1000);
   if (row.expires_at < now) return json({ ok: false, err: 'expired' });
 
   if (!row.hwid) {
@@ -110,6 +159,27 @@ async function validate(request, env) {
   return json({ ok: true, exp, expires_at: row.expires_at, sig: b64(sig), user });
 }
 
+async function session(request, env) {
+  const auth = request.headers.get('Authorization') || '';
+  if (!auth.startsWith('Bearer ')) return json({ ok: false, err: 'key' }, 401);
+
+  const parts = auth.slice(7).trim().split('|');
+  if (parts.length !== 5) return json({ ok: false, err: 'bad token' }, 401);
+
+  const key = parts[0];
+  const hwid = parts[1];
+  const now = Math.floor(Date.now() / 1000);
+
+  const row = await env.dusk.prepare(
+    'SELECT hwid, expires_at, revoked FROM keys WHERE key = ?').bind(key).first();
+  if (!row || row.revoked) return json({ ok: false, err: 'revoked' }, 401);
+  if (row.expires_at < now) return json({ ok: false, err: 'expired' }, 401);
+  if (row.hwid !== hwid) return json({ ok: false, err: 'hwid' }, 401);
+
+  await env.dusk.prepare('UPDATE keys SET last_seen = ? WHERE key = ?').bind(now, key).run();
+  return json({ ok: true, exp: now + 86400 });
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -120,18 +190,23 @@ export default {
       const row = await env.dusk.prepare(
         "SELECT v, sha256 FROM meta WHERE k = 'latest'").first();
       if (!row) return json({ ok: false, err: 'missing' }, 404);
-      return new Response(JSON.stringify({ ok: true, v: row.v, sha256: row.sha256 }), {
-        headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
-      });
+      return json({ ok: true, v: row.v, sha256: row.sha256 });
     }
 
     if (url.pathname === '/v1/validate') {
       if (request.method !== 'POST') return json({ ok: false, err: 'method' }, 405);
-      return validate(request, env);
+      return validate(request, env, ctx);
     }
 
-    if (url.pathname === '/v1/download') return gatedBlob(env, url, 'launcher.zip');
-    if (url.pathname === '/v1/package') return gatedBlob(env, url, 'package.zip');
+    if (url.pathname === '/v1/session') {
+      if (request.method !== 'POST') return json({ ok: false, err: 'method' }, 405);
+      return session(request, env);
+    }
+
+    if (url.pathname === '/v1/download')
+      return gatedBlob(request, env, url, 'launcher.zip');
+    if (url.pathname === '/v1/package')
+      return gatedBlob(request, env, url, 'package.zip');
 
     if (url.pathname === '/discord') {
       if (request.method !== 'POST') return json({ ok: false, err: 'method' }, 405);
