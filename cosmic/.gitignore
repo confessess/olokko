@@ -1,0 +1,10 @@
+.vs/
+Build/
+*.obj
+*.pdb
+*.ilk
+*.idb
+*.user
+*.vcxproj.user
+.ninja_log
+.ninja_deps

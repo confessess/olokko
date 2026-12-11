@@ -1,0 +1,10 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="kerosene.vcxproj" Id="a2ea39bc-cbf5-432b-858e-8fc43d687c54" />
+  <Project Path="Loader/DuskLoader.vcxproj" Id="b7c1e2d4-9a3f-4c58-8e21-6f0d3a5b9c47">
+    <Platform Project="x64" />
+  </Project>
+</Solution>
