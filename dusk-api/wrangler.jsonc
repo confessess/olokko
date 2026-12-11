@@ -1,0 +1,22 @@
+{
+  "name": "dusk-api",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "vars": {
+    "DISCORD_APP_ID": "1580262907101577339",
+    "GUILD_ID": "1580214099068067892",
+    "ROLE_ID": "1580262164487344310",
+    "PANEL_CHANNEL_ID": "1580262075677020180",
+    "PUBLIC_URL": "https://dusk-api.duskdev.workers.dev"
+  },
+  "kv_namespaces": [
+    { "binding": "LAUNCHER", "id": "aa66d38f32d64032998db8c6c137c505" }
+  ],
+  "d1_databases": [
+    {
+      "binding": "dusk",
+      "database_name": "dusk",
+      "database_id": "c826ee57-54da-4f9c-8990-6e22f84ce858"
+    }
+  ]
+}
