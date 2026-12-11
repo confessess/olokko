@@ -837,6 +837,9 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <Manifest Include="build_compat\app.manifest" />
+  </ItemGroup>
+  <ItemGroup>
     <ResourceCompile Include="app.rc" />
   </ItemGroup>
   <ItemGroup>

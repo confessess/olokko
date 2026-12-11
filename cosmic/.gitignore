@@ -8,3 +8,12 @@ Build/
 *.vcxproj.user
 .ninja_log
 .ninja_deps.wrangler/
+_pkg/
+_lpkg/
+_lpkg2/
+_pkg_src.zip
+package_new.zip
+launcher_old.zip
+launcher_new.zip
+*.ninja_deps
+.wrangler/
