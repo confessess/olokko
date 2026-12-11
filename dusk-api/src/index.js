@@ -54,7 +54,7 @@ function keyFrom(request, url) {
   const auth = request.headers.get('Authorization') || '';
   if (auth.startsWith('Bearer ')) {
     const parts = auth.slice(7).trim().split('|');
-    if (parts.length === 5 && parts[0]) return parts[0];
+    if (parts.length >= 5 && parts[0]) return parts[0];
   }
   return (url.searchParams.get('key') || '').trim();
 }
@@ -164,7 +164,7 @@ async function session(request, env) {
   if (!auth.startsWith('Bearer ')) return json({ ok: false, err: 'key' }, 401);
 
   const parts = auth.slice(7).trim().split('|');
-  if (parts.length !== 5) return json({ ok: false, err: 'bad token' }, 401);
+  if (parts.length < 5) return json({ ok: false, err: 'bad token' }, 401);
 
   const key = parts[0];
   const hwid = parts[1];
@@ -178,6 +178,83 @@ async function session(request, env) {
 
   await env.dusk.prepare('UPDATE keys SET last_seen = ? WHERE key = ?').bind(now, key).run();
   return json({ ok: true, exp: now + 86400 });
+}
+
+// --- build attestation ---------------------------------------------------
+// The module hashes its own .text and posts it here. Only hashes present and
+// active in `builds` are accepted, so a rebuilt or patched binary that was
+// never registered never gets a session.
+const SESSION_TTL = 900;
+
+async function attest(request, env) {
+  const auth = request.headers.get('Authorization') || '';
+  if (!auth.startsWith('Bearer ')) return json({ ok: false, err: 'key' }, 401);
+
+  const parts = auth.slice(7).trim().split('|');
+  if (parts.length < 5) return json({ ok: false, err: 'bad token' }, 401);
+
+  const key = parts[0];
+  const hwid = parts[1];
+
+  let body;
+  try { body = await request.json(); }
+  catch { return json({ ok: false, err: 'bad json' }, 400); }
+
+  const hash = String(body.h || '').trim().toLowerCase();
+  if (hash.length !== 64) return json({ ok: false, err: 'bad hash' }, 400);
+
+  const now = Math.floor(Date.now() / 1000);
+  const row = await env.dusk.prepare(
+    'SELECT hwid, expires_at, revoked FROM keys WHERE key = ?').bind(key).first();
+  if (!row || row.revoked) return json({ ok: false, err: 'revoked' }, 401);
+  if (row.expires_at < now) return json({ ok: false, err: 'expired' }, 401);
+  if (row.hwid !== hwid) return json({ ok: false, err: 'hwid' }, 401);
+
+  const build = await env.dusk.prepare(
+    'SELECT v FROM builds WHERE sha = ? AND active = 1').bind(hash).first();
+  if (!build) return json({ ok: false, err: 'build' }, 401);
+
+  await env.dusk.prepare(
+    'UPDATE keys SET last_seen = ?, attested = ? WHERE key = ?')
+    .bind(now, hash, key).run();
+
+  return json({ ok: true, exp: now + SESSION_TTL });
+}
+
+// --- HWID reset ----------------------------------------------------------
+const RESET_MAX = 2;
+const RESET_WINDOW = 30 * 86400;
+
+async function reset(request, env) {
+  let body;
+  try { body = await request.json(); }
+  catch { return json({ ok: false, err: 'bad json' }, 400); }
+
+  const key = String(body.key || '').trim();
+  const hwid = String(body.hwid || '').trim();
+  if (!key || !hwid) return json({ ok: false, err: 'missing fields' }, 400);
+
+  const now = Math.floor(Date.now() / 1000);
+  const row = await env.dusk.prepare(
+    'SELECT hwid, expires_at, revoked, reset_at, reset_count FROM keys WHERE key = ?')
+    .bind(key).first();
+
+  if (!row) return json({ ok: false, err: 'unknown key' });
+  if (row.revoked) return json({ ok: false, err: 'revoked' });
+  if (row.expires_at < now) return json({ ok: false, err: 'expired' });
+
+  const used = row.reset_count || 0;
+  if (row.hwid === hwid) return json({ ok: true, hwid, left: RESET_MAX - used });
+
+  const fresh = !row.reset_at || now - row.reset_at > RESET_WINDOW;
+  const spent = fresh ? 0 : used;
+  if (spent >= RESET_MAX) return json({ ok: false, err: 'reset limit', left: 0 });
+
+  await env.dusk.prepare(
+    'UPDATE keys SET hwid = ?, reset_at = ?, reset_count = ? WHERE key = ?')
+    .bind(hwid, fresh ? now : row.reset_at, spent + 1, key).run();
+
+  return json({ ok: true, hwid, left: RESET_MAX - spent - 1 });
 }
 
 export default {
@@ -201,6 +278,16 @@ export default {
     if (url.pathname === '/v1/session') {
       if (request.method !== 'POST') return json({ ok: false, err: 'method' }, 405);
       return session(request, env);
+    }
+
+    if (url.pathname === '/v1/attest') {
+      if (request.method !== 'POST') return json({ ok: false, err: 'method' }, 405);
+      return attest(request, env);
+    }
+
+    if (url.pathname === '/v1/reset') {
+      if (request.method !== 'POST') return json({ ok: false, err: 'method' }, 405);
+      return reset(request, env);
     }
 
     if (url.pathname === '/v1/download')

@@ -4,6 +4,7 @@
 #include <bcrypt.h>
 #include <shlobj.h>
 #include <vector>
+#include <string>
 
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "bcrypt.lib")
@@ -14,6 +15,11 @@ namespace {
 
     constexpr wchar_t kHost[] = L"dusk-api.duskdev.workers.dev";
     constexpr wchar_t kExeName[] = L"Dusk.exe";
+
+    // Response ceilings. The version blob is a few hundred bytes; the package
+    // is ~11 MB today, so 96 MB is generous without being unbounded.
+    constexpr size_t kVersionCap = 64u * 1024u;
+    constexpr size_t kPackageCap = 96u * 1024u * 1024u;
 
     std::wstring Widen(const std::string& s)
     {
@@ -120,7 +126,8 @@ namespace {
         }
     };
 
-    bool ReadAll(HINTERNET req, std::vector<unsigned char>& out, const upd::Progress* progress = nullptr)
+    bool ReadAll(HINTERNET req, std::vector<unsigned char>& out,
+        const upd::Progress* progress = nullptr, size_t cap = 8u * 1024u * 1024u)
     {
         std::vector<unsigned char> chunk(65536);
         unsigned long long total = 0;
@@ -129,9 +136,67 @@ namespace {
             DWORD read = 0;
             if (!WinHttpReadData(req, chunk.data(), (DWORD)chunk.size(), &read)) return false;
             if (read == 0) break;
-            out.insert(out.end(), chunk.begin(), chunk.begin() + read);
             total += read;
+            if (total > cap) return false;
+            out.insert(out.end(), chunk.begin(), chunk.begin() + read);
             if (progress && progress->onPercent) progress->onPercent((int)(total / 1024));
+        }
+        return true;
+    }
+
+    // Every central-directory name must stay inside the extraction folder.
+    // tar.exe follows whatever the zip says; "../" or "C:\" would escape.
+    bool ZipEntriesSafe(const std::vector<unsigned char>& zip)
+    {
+        if (zip.size() < 22) return false;
+
+        const size_t floor = zip.size() > 65557 ? zip.size() - 65557 : 0;
+        size_t eocd = std::string::npos;
+        for (size_t i = zip.size() - 22;; --i)
+        {
+            if (zip[i] == 0x50 && zip[i + 1] == 0x4b && zip[i + 2] == 0x05 && zip[i + 3] == 0x06)
+            {
+                eocd = i;
+                break;
+            }
+            if (i == floor) break;
+        }
+        if (eocd == std::string::npos) return false;
+
+        auto u16 = [&](size_t p) -> unsigned {
+            return (unsigned)zip[p] | ((unsigned)zip[p + 1] << 8);
+            };
+        auto u32 = [&](size_t p) -> size_t {
+            return (size_t)zip[p] | ((size_t)zip[p + 1] << 8) |
+                ((size_t)zip[p + 2] << 16) | ((size_t)zip[p + 3] << 24);
+            };
+
+        const unsigned count = u16(eocd + 10);
+        size_t p = u32(eocd + 16);
+        if (p >= zip.size()) return false;
+
+        for (unsigned i = 0; i < count; ++i)
+        {
+            if (p + 46 > zip.size()) return false;
+            if (!(zip[p] == 0x50 && zip[p + 1] == 0x4b && zip[p + 2] == 0x01 && zip[p + 3] == 0x02))
+                return false;
+
+            const unsigned nameLen = u16(p + 28);
+            const unsigned extraLen = u16(p + 30);
+            const unsigned cmtLen = u16(p + 32);
+            const size_t nameOff = p + 46;
+            if (nameOff + nameLen > zip.size()) return false;
+
+            if (nameLen)
+            {
+                const char* n = (const char*)zip.data() + nameOff;
+                if (n[0] == '/' || n[0] == '\\') return false;
+                if (nameLen > 1 && n[1] == ':') return false;
+                for (unsigned k = 0; k + 1 < nameLen; ++k)
+                    if (n[k] == '.' && n[k + 1] == '.') return false;
+            }
+
+            p = nameOff + nameLen + extraLen + cmtLen;
         }
         return true;
     }
@@ -210,17 +275,26 @@ std::wstring upd::RootDir()
 bool upd::IsNewer(const std::string& remote, const std::string& local)
 {
     size_t ri = 0, li = 0;
-    while (ri < remote.size() && li < local.size())
+    for (;;)
     {
-        size_t rd = remote.find('.', ri), ld = local.find('.', li);
-        int r = atoi(remote.substr(ri, rd == std::string::npos ? std::string::npos : rd - ri).c_str());
-        int l = atoi(local.substr(li, ld == std::string::npos ? std::string::npos : ld - li).c_str());
+        if (ri >= remote.size() && li >= local.size()) return false;
+
+        const size_t rd = remote.find('.', ri);
+        const size_t ld = local.find('.', li);
+
+        const int r = ri < remote.size()
+            ? atoi(remote.substr(ri, rd == std::string::npos ? std::string::npos : rd - ri).c_str())
+            : 0;
+        const int l = li < local.size()
+            ? atoi(local.substr(li, ld == std::string::npos ? std::string::npos : ld - li).c_str())
+            : 0;
+
         if (r != l) return r > l;
-        if (rd == std::string::npos || ld == std::string::npos) return false;
-        ri = rd + 1;
-        li = ld + 1;
+
+        if (rd == std::string::npos && ld == std::string::npos) return false;
+        ri = rd == std::string::npos ? remote.size() : rd + 1;
+        li = ld == std::string::npos ? local.size() : ld + 1;
     }
-    return false;
 }
 
 bool upd::IsSafeVersion(const std::string& v)
@@ -264,7 +338,7 @@ upd::LatestResult upd::LatestVersion(Release& out)
     if (!req) return LatestResult::Failed;
 
     std::vector<unsigned char> body;
-    const bool read = ReadAll(req, body);
+    const bool read = ReadAll(req, body, nullptr, kVersionCap);
     WinHttpCloseHandle(req);
 
     if (!read || status != 200) return LatestResult::Failed;
@@ -317,7 +391,7 @@ std::wstring upd::InstallAndLaunch(const Release& rel, const std::string& key,
             HINTERNET req = http.Send(L"/v1/package", status, finalUrl, Widen(token));
             if (!req) return L"Download failed";
             if (status != 200) { WinHttpCloseHandle(req); return L"Download failed"; }
-            bool ok = ReadAll(req, zip, &progress);
+            bool ok = ReadAll(req, zip, &progress, kPackageCap);
             WinHttpCloseHandle(req);
             if (!ok || zip.empty()) return L"Download failed";
         }
@@ -327,6 +401,8 @@ std::wstring upd::InstallAndLaunch(const Release& rel, const std::string& key,
             if (progress.onState) progress.onState(L"Verifying");
             if (Sha256Hex(zip) != rel.sha256) return L"Hash mismatch";
         }
+
+        if (!ZipEntriesSafe(zip)) return L"Package layout rejected";
 
         if (progress.onState) progress.onState(L"Extracting");
         const std::wstring zipPath = RootDir() + L"\\staging.zip";

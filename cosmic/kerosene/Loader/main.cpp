@@ -66,6 +66,10 @@ namespace {
     ImVec2 g_boxMax{};
     std::string g_key;
 
+    ImVec2 g_resetMin{};
+    ImVec2 g_resetMax{};
+    std::atomic<bool> g_resetting{ false };
+
     ID3D11Device* g_dev = nullptr;
     ID3D11DeviceContext* g_ctx = nullptr;
     IDXGISwapChain* g_swap = nullptr;
@@ -255,6 +259,31 @@ namespace {
         g_done.store(true);
     }
 
+    // Self-service rebind for a key that is locked to an older machine.
+    void DoReset()
+    {
+        if (g_resetting.exchange(true)) return;
+
+        std::thread([]()
+            {
+                std::string hwid;
+                int left = 0;
+                const std::wstring err = auth::ResetHwid(g_key, hwid, left);
+                g_resetting.store(false);
+
+                if (!err.empty())
+                {
+                    SetState(StError, upd::NarrowUtf8(err).c_str());
+                    return;
+                }
+
+                char msg[64];
+                std::snprintf(msg, sizeof(msg), "HWID reset - %d left", left);
+                SetState(StChecking, msg);
+                RunUpdate();
+            }).detach();
+    }
+
     void SubmitKey()
     {
         g_key.assign(g_keybuf);
@@ -339,6 +368,13 @@ namespace {
             if (mx >= g_boxMin.x && mx <= g_boxMax.x && my >= g_boxMin.y && my <= g_boxMax.y)
             {
                 g_keyActive = true;
+                return 0;
+            }
+            if (g_resetMax.x > g_resetMin.x &&
+                mx >= g_resetMin.x && mx <= g_resetMax.x &&
+                my >= g_resetMin.y && my <= g_resetMax.y)
+            {
+                DoReset();
                 return 0;
             }
             g_keyActive = false;
@@ -440,6 +476,9 @@ namespace {
         const ImVec2 o(0.f, 0.f);
         const ImVec2 b(ww, wh);
 
+        g_resetMin = ImVec2(0.f, 0.f);
+        g_resetMax = ImVec2(0.f, 0.f);
+
         ImDrawList* dl = ImGui::GetWindowDrawList();
 
         dl->AddRectFilled(o, b, c_tint, 16.f);
@@ -501,13 +540,31 @@ namespace {
         CenterText(dl, ww, g_font, 16.f, 132.f, col, status);
 
         if (st == StError)
-            CenterText(dl, ww, g_font, 12.f, 160.f, c_muted, "press esc to close");
+        {
+            CenterText(dl, ww, g_font, 12.f, 158.f, c_muted, "press esc to close");
+
+            if (std::strcmp(status, "hwid mismatch") == 0)
+            {
+                const char* label = g_resetting.load()
+                    ? "resetting..." : "this is a new machine - reset HWID";
+
+                const ImVec2 sz = g_font->CalcTextSizeA(13.f, FLT_MAX, 0.f, label);
+                const float lx = (ww - sz.x) * 0.5f;
+                const float ly = 180.f;
+
+                g_resetMin = ImVec2(lx, ly - 2.f);
+                g_resetMax = ImVec2(lx + sz.x, ly + 17.f);
+
+                dl->AddText(g_font, 13.f, ImVec2(lx, ly), c_accent, label);
+                dl->AddLine(ImVec2(lx, ly + 16.f), ImVec2(lx + sz.x, ly + 16.f), c_accent, 1.f);
+            }
+        }
 
         const float bw = 280.f;
         const float bx = (ww - bw) * 0.5f;
-        dl->AddRectFilled(ImVec2(bx, 194.f), ImVec2(bx + bw, 198.f), c_track, 2.f);
+        dl->AddRectFilled(ImVec2(bx, 214.f), ImVec2(bx + bw, 218.f), c_track, 2.f);
         if (prog > 0.f)
-            dl->AddRectFilled(ImVec2(bx, 194.f), ImVec2(bx + bw * prog, 198.f), c_accent, 2.f);
+            dl->AddRectFilled(ImVec2(bx, 214.f), ImVec2(bx + bw * prog, 218.f), c_accent, 2.f);
     }
 
 }

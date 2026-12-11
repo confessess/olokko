@@ -4,6 +4,9 @@
 #include <winhttp.h>
 #include <bcrypt.h>
 #include <vector>
+#include <string>
+
+#include "../Source/Shared/pubkey.h"
 
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "bcrypt.lib")
@@ -14,15 +17,7 @@ namespace {
 
     constexpr wchar_t kHost[] = L"dusk-api.duskdev.workers.dev";
     constexpr wchar_t kPath[] = L"/v1/validate";
-
-    // P-256 public key, 0x04 || X || Y.
-    const unsigned char kPub[] = {
-        0x04,0x3a,0xfa,0x21,0xb7,0x88,0xd0,0xf5,0x72,0x17,0xd6,0x0f,0xb0,0xdb,0x1f,0xca,
-        0xbc,0x58,0x6c,0xc0,0xb7,0x29,0x10,0x3d,0x6e,0xde,0x94,0xe8,0xf8,0xbe,0xbc,0x33,
-        0xd6,0x5b,0x84,0x95,0xd7,0xdd,0x28,0x2e,0x63,0x8f,0x68,0xfe,0xec,0x10,0xe8,0xbe,
-        0xa5,0x74,0x63,0xd5,0x8a,0xed,0x5e,0x8f,0xd0,0xec,0xfb,0x50,0x82,0xbd,0x01,0x37,
-        0x0b
-    };
+    constexpr wchar_t kResetPath[] = L"/v1/reset";
 
     const char* kHex = "0123456789abcdef";
 
@@ -125,6 +120,75 @@ namespace {
         return upd::RootDir() + L"\\key.txt";
     }
 
+    // SMBIOS string #idx (1-based) from the table that follows the structure at off.
+    std::string SmbString(const std::vector<unsigned char>& buf, size_t off, size_t len,
+        unsigned char idx)
+    {
+        if (idx == 0) return {};
+        size_t p = off + len;
+        for (unsigned char i = 1; i < idx; ++i)
+        {
+            while (p < buf.size() && buf[p] != 0) ++p;
+            if (p >= buf.size()) return {};
+            ++p;
+        }
+        std::string s;
+        while (p < buf.size() && buf[p] != 0) s.push_back((char)buf[p++]);
+        return s;
+    }
+
+    // Shared POST. Returns false only when the request never completed.
+    bool Post(const wchar_t* path, const std::string& body, DWORD& status, std::string& response)
+    {
+        status = 0;
+
+        HINTERNET session = WinHttpOpen(L"dusk-launcher/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!session) return false;
+
+        DWORD prot = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &prot, sizeof(prot));
+        WinHttpSetTimeouts(session, 5000, 5000, 10000, 10000);
+
+        HINTERNET conn = WinHttpConnect(session, kHost, INTERNET_DEFAULT_HTTPS_PORT, 0);
+        if (!conn) { WinHttpCloseHandle(session); return false; }
+
+        HINTERNET req = WinHttpOpenRequest(conn, L"POST", path, nullptr,
+            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+        if (!req)
+        {
+            WinHttpCloseHandle(conn);
+            WinHttpCloseHandle(session);
+            return false;
+        }
+
+        const wchar_t* hdr = L"content-type: application/json\r\n";
+        bool sent = WinHttpSendRequest(req, hdr, (DWORD)-1L, (LPVOID)body.data(),
+            (DWORD)body.size(), (DWORD)body.size(), 0) && WinHttpReceiveResponse(req, nullptr);
+
+        if (sent)
+        {
+            DWORD len = sizeof(status);
+            WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_HEADER_NAME_BY_INDEX, &status, &len, WINHTTP_NO_HEADER_INDEX);
+
+            std::vector<char> chunk(4096);
+            for (;;)
+            {
+                DWORD read = 0;
+                if (!WinHttpReadData(req, chunk.data(), (DWORD)chunk.size(), &read) || read == 0)
+                    break;
+                response.append(chunk.data(), read);
+                if (response.size() > 8192) break;
+            }
+        }
+
+        WinHttpCloseHandle(req);
+        WinHttpCloseHandle(conn);
+        WinHttpCloseHandle(session);
+        return sent;
+    }
+
 } // namespace
 
 std::string auth::LoadKey()
@@ -174,30 +238,31 @@ std::string auth::Hwid()
         std::vector<unsigned char> buf(sz);
         if (GetSystemFirmwareTable('RSMB', 0, buf.data(), sz))
         {
+            bool have_uuid = false;
             size_t off = 8;
             while (off + 4 <= buf.size())
             {
                 const unsigned char type = buf[off];
                 const unsigned char len = buf[off + 1];
                 if (len < 4) break;
-                if (type == 1 && len >= 25 && off + 24 <= buf.size())
+
+                if (type == 1 && len >= 25 && off + 24 <= buf.size() && !have_uuid)
                 {
                     seed.insert(seed.end(), buf.begin() + off + 8, buf.begin() + off + 24);
-                    break;
+                    have_uuid = true;
                 }
+                else if (type == 2 && len >= 8)
+                {
+                    const std::string bs = SmbString(buf, off, len, buf[off + 7]);
+                    seed.insert(seed.end(), bs.begin(), bs.end());
+                }
+
                 size_t next = off + len;
                 while (next + 1 < buf.size() && !(buf[next] == 0 && buf[next + 1] == 0)) ++next;
                 off = next + 2;
             }
         }
     }
-
-    wchar_t cpu[256]{};
-    DWORD cb = sizeof(cpu);
-    if (RegGetValueW(HKEY_LOCAL_MACHINE,
-        L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
-        L"ProcessorNameString", RRF_RT_REG_SZ, nullptr, cpu, &cb) == ERROR_SUCCESS)
-        seed.insert(seed.end(), (unsigned char*)cpu, (unsigned char*)cpu + cb);
 
     if (seed.empty())
         seed.push_back('x');
@@ -221,46 +286,9 @@ std::wstring auth::Validate(const std::string& key, std::string& outToken)
     const std::string body =
         "{\"key\":\"" + key + "\",\"hwid\":\"" + hwid + "\",\"nonce\":\"" + nonce + "\"}";
 
-    HINTERNET session = WinHttpOpen(L"dusk-launcher/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!session) return L"Network unavailable";
-
     std::string response;
     DWORD status = 0;
-
-    HINTERNET conn = WinHttpConnect(session, kHost, INTERNET_DEFAULT_HTTPS_PORT, 0);
-    if (conn)
-    {
-        HINTERNET req = WinHttpOpenRequest(conn, L"POST", kPath, nullptr,
-            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-            WINHTTP_FLAG_SECURE);
-        if (req)
-        {
-            const wchar_t* hdr = L"content-type: application/json\r\n";
-            if (WinHttpSendRequest(req, hdr, (DWORD)-1L, (LPVOID)body.data(),
-                (DWORD)body.size(), (DWORD)body.size(), 0) &&
-                WinHttpReceiveResponse(req, nullptr))
-            {
-                DWORD len = sizeof(status);
-                WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                    WINHTTP_HEADER_NAME_BY_INDEX, &status, &len, WINHTTP_NO_HEADER_INDEX);
-
-                std::vector<char> chunk(4096);
-                for (;;)
-                {
-                    DWORD read = 0;
-                    if (!WinHttpReadData(req, chunk.data(), (DWORD)chunk.size(), &read) || read == 0)
-                        break;
-                    response.append(chunk.data(), read);
-                }
-            }
-            WinHttpCloseHandle(req);
-        }
-        WinHttpCloseHandle(conn);
-    }
-    WinHttpCloseHandle(session);
-
-    if (status == 0) return L"Network unavailable";
+    if (!Post(kPath, body, status, response)) return L"Network unavailable";
     if (status != 200) return L"Server error " + std::to_wstring(status);
 
     if (response.find("\"ok\":true") == std::string::npos)
@@ -280,29 +308,36 @@ std::wstring auth::Validate(const std::string& key, std::string& outToken)
     if (!Sha256((const unsigned char*)payload.data(), payload.size(), digest))
         return L"Hash failed";
 
-    BCRYPT_ALG_HANDLE alg{};
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0) < 0)
-        return L"Crypto unavailable";
-
-    BCRYPT_ECCKEY_BLOB hdr{ BCRYPT_ECDSA_PUBLIC_P256_MAGIC, 32 };
-    std::vector<unsigned char> blob(sizeof(hdr) + 64);
-    memcpy(blob.data(), &hdr, sizeof(hdr));
-    memcpy(blob.data() + sizeof(hdr), kPub + 1, 64);
-
-    BCRYPT_KEY_HANDLE vk{};
-    bool valid = false;
-    if (BCryptImportKeyPair(alg, nullptr, BCRYPT_ECCPUBLIC_BLOB, &vk, blob.data(),
-        (ULONG)blob.size(), 0) >= 0)
-    {
-        valid = BCryptVerifySignature(vk, nullptr, digest, 32,
-            (PUCHAR)sig.data(), (ULONG)sig.size(), 0) >= 0;
-        BCryptDestroyKey(vk);
-    }
-    BCryptCloseAlgorithmProvider(alg, 0);
-
-    if (!valid) return L"Signature invalid";
+    if (!dusk::key::verify(digest, (const unsigned char*)sig.data(), sig.size()))
+        return L"Signature invalid";
 
     outToken = key + "|" + hwid + "|" + nonce + "|" + std::to_string(exp) + "|" +
         JsonStr(response, "sig");
+    return {};
+}
+
+std::wstring auth::ResetHwid(const std::string& key, std::string& outHwid, int& left)
+{
+    outHwid.clear();
+    left = 0;
+    if (key.empty()) return L"No key";
+
+    const std::string hwid = Hwid();
+    const std::string body = "{\"key\":\"" + key + "\",\"hwid\":\"" + hwid + "\"}";
+
+    std::string response;
+    DWORD status = 0;
+    if (!Post(kResetPath, body, status, response)) return L"Network unavailable";
+    if (status != 200) return L"Server error " + std::to_wstring(status);
+
+    if (response.find("\"ok\":true") == std::string::npos)
+    {
+        std::string err = JsonStr(response, "err");
+        if (err.empty()) err = "Rejected";
+        return Widen(err);
+    }
+
+    left = (int)JsonNum(response, "left");
+    outHwid = hwid;
     return {};
 }

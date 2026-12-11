@@ -96,21 +96,13 @@
 // ---------------------------------------------------------------
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
+#include "Shared/pubkey.h"
 
 namespace {
 
-    // Same P-256 key the loader pins.
-    const unsigned char kGatePub[] = {
-        0x04,0x3a,0xfa,0x21,0xb7,0x88,0xd0,0xf5,0x72,0x17,0xd6,0x0f,0xb0,0xdb,0x1f,0xca,
-        0xbc,0x58,0x6c,0xc0,0xb7,0x29,0x10,0x3d,0x6e,0xde,0x94,0xe8,0xf8,0xbe,0xbc,0x33,
-        0xd6,0x5b,0x84,0x95,0xd7,0xdd,0x28,0x2e,0x63,0x8f,0x68,0xfe,0xec,0x10,0xe8,0xbe,
-        0xa5,0x74,0x63,0xd5,0x8a,0xed,0x5e,0x8f,0xd0,0xec,0xfb,0x50,0x82,0xbd,0x01,0x37,
-        0x0b
-    };
-
     // Dev machines allowed to run without a launcher token.
     const char* kDevHwid[8] = {
-        "0b7e469fb09f9c6b76af7dc7b0648b793753176bbf97852d15604ee4ee538e71",
+        "5e365138056da9764cb2f4a76f307a5663dc51d0546339f5be254232e6827e7a",
     };
 
     constexpr wchar_t kGateHost[] = L"dusk-api.duskdev.workers.dev";
@@ -212,7 +204,26 @@ namespace {
         return p;
     }
 
+    // SMBIOS string #idx (1-based) from the table that follows the structure at off.
+    std::string Gate_SmbString(const std::vector<unsigned char>& buf, size_t off, size_t len,
+        unsigned char idx)
+    {
+        if (idx == 0) return {};
+        size_t p = off + len;
+        for (unsigned char i = 1; i < idx; ++i)
+        {
+            while (p < buf.size() && buf[p] != 0) ++p;
+            if (p >= buf.size()) return {};
+            ++p;
+        }
+        std::string s;
+        while (p < buf.size() && buf[p] != 0) s.push_back((char)buf[p++]);
+        return s;
+    }
+
     // Must stay byte-identical to auth::Hwid in the loader.
+    // Volume serial + SMBIOS system UUID + baseboard serial. No CPU name:
+    // a processor swap should not cost a customer a key.
     std::string Gate_Hwid()
     {
         std::vector<unsigned char> seed;
@@ -227,30 +238,31 @@ namespace {
             std::vector<unsigned char> buf(sz);
             if (GetSystemFirmwareTable('RSMB', 0, buf.data(), sz))
             {
+                bool have_uuid = false;
                 size_t off = 8;
                 while (off + 4 <= buf.size())
                 {
                     const unsigned char type = buf[off];
                     const unsigned char len = buf[off + 1];
                     if (len < 4) break;
-                    if (type == 1 && len >= 25 && off + 24 <= buf.size())
+
+                    if (type == 1 && len >= 25 && off + 24 <= buf.size() && !have_uuid)
                     {
                         seed.insert(seed.end(), buf.begin() + off + 8, buf.begin() + off + 24);
-                        break;
+                        have_uuid = true;
                     }
+                    else if (type == 2 && len >= 8)
+                    {
+                        const std::string bs = Gate_SmbString(buf, off, len, buf[off + 7]);
+                        seed.insert(seed.end(), bs.begin(), bs.end());
+                    }
+
                     size_t next = off + len;
                     while (next + 1 < buf.size() && !(buf[next] == 0 && buf[next + 1] == 0)) ++next;
                     off = next + 2;
                 }
             }
         }
-
-        wchar_t cpu[256]{};
-        DWORD cb = sizeof(cpu);
-        if (RegGetValueW(HKEY_LOCAL_MACHINE,
-            L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
-            L"ProcessorNameString", RRF_RT_REG_SZ, nullptr, cpu, &cb) == ERROR_SUCCESS)
-            seed.insert(seed.end(), (unsigned char*)cpu, (unsigned char*)cpu + cb);
 
         if (seed.empty())
             seed.push_back('x');
@@ -280,7 +292,8 @@ namespace {
         g_Gate_Remaining.store(secs, std::memory_order_relaxed);
     }
 
-    bool Gate_Post(const std::wstring& path, const std::string& bearer, int& status, std::string& resp)
+    bool Gate_Post(const std::wstring& path, const std::string& bearer, const std::string& payload,
+        int& status, std::string& resp)
     {
         status = 0;
         HINTERNET net = WinHttpOpen(L"dusk-module/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -306,10 +319,9 @@ namespace {
         const std::wstring hdr =
             L"content-type: application/json\r\nAuthorization: Bearer " +
             Gate_Wide(bearer) + L"\r\n";
-        const char body[] = "{}";
 
         bool ok = WinHttpSendRequest(req, hdr.c_str(), (DWORD)-1L,
-            (LPVOID)body, (DWORD)(sizeof(body) - 1), (DWORD)(sizeof(body) - 1), 0) &&
+            (LPVOID)payload.data(), (DWORD)payload.size(), (DWORD)payload.size(), 0) &&
             WinHttpReceiveResponse(req, nullptr);
 
         if (ok)
@@ -341,6 +353,90 @@ namespace {
         return ok;
     }
 
+    // SHA-256 over our own .text section, taken from the file on disk so the
+    // value matches what the build machine hashed. In-memory hashing would
+    // pick up base relocations.
+    bool Gate_Text_Hash(std::string& hex)
+    {
+        wchar_t path[MAX_PATH]{};
+        if (!GetModuleFileNameW(nullptr, path, MAX_PATH)) return false;
+
+        HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, OPEN_EXISTING, 0, nullptr);
+        if (f == INVALID_HANDLE_VALUE) return false;
+
+        LARGE_INTEGER size{};
+        if (!GetFileSizeEx(f, &size) || size.QuadPart < 1024 || size.QuadPart >(64LL << 20))
+        {
+            CloseHandle(f);
+            return false;
+        }
+
+        std::vector<unsigned char> img((size_t)size.QuadPart);
+        size_t got = 0;
+        while (got < img.size())
+        {
+            DWORD rd = 0;
+            if (!ReadFile(f, img.data() + got, (DWORD)(img.size() - got), &rd, nullptr) || !rd)
+                break;
+            got += rd;
+        }
+        CloseHandle(f);
+        if (got != img.size()) return false;
+
+        const auto* dos = (const IMAGE_DOS_HEADER*)img.data();
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+
+        const size_t nt_off = (size_t)dos->e_lfanew;
+        if (nt_off + sizeof(IMAGE_NT_HEADERS) > img.size()) return false;
+
+        const auto* nt = (const IMAGE_NT_HEADERS*)(img.data() + nt_off);
+        if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+
+        const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+        for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec)
+        {
+            if (memcmp(sec->Name, ".text", 5) != 0) continue;
+
+            const size_t off = sec->PointerToRawData;
+            const size_t len = sec->SizeOfRawData;
+            if (off == 0 || len == 0 || off + len > img.size()) return false;
+
+            unsigned char digest[32]{};
+            if (!Gate_Sha256(img.data() + off, len, digest)) return false;
+            hex = Gate_Hex(digest, 32);
+            return true;
+        }
+        return false;
+    }
+
+    // 0 = attested, 1 = rejected, 2 = could not reach the server.
+    int Gate_Attest(const std::string& token, long long& left)
+    {
+        std::string hash;
+        if (!Gate_Text_Hash(hash)) return 2;
+
+        int status = 0;
+        std::string body;
+        if (!Gate_Post(L"/v1/attest", token, "{\"h\":\"" + hash + "\"}", status, body))
+            return 2;
+
+        if (status == 401 || status == 403) return 1;
+        if (status != 200) return 2;
+        if (body.find("\"ok\":true") == std::string::npos) return 1;
+
+        const size_t p = body.find("\"exp\":");
+        if (p == std::string::npos) return 2;
+
+        const long long exp = std::atoll(body.c_str() + p + 6);
+        const long long now = (long long)std::time(nullptr);
+        if (exp <= now) return 2;
+
+        left = exp - now;
+        Gate_SetLeft(left);
+        return 0;
+    }
+
     void Gate_Heartbeat(std::string token)
     {
         int misses = 0;
@@ -350,24 +446,16 @@ namespace {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             if (g_Gate_Dead.load()) return;
 
-            int status = 0;
-            std::string body;
-            const bool sent = Gate_Post(L"/v1/session", token, status, body);
+            long long left = 0;
+            const int att = Gate_Attest(token, left);
 
-            if (sent && status == 200 && body.find("\"ok\":true") != std::string::npos)
+            if (att == 0)
             {
-                const size_t p = body.find("\"exp\":");
-                if (p != std::string::npos)
-                {
-                    const long long exp = std::atoll(body.c_str() + p + 6);
-                    const long long now = (long long)std::time(nullptr);
-                    if (exp > now) Gate_SetLeft(exp - now);
-                }
                 misses = 0;
                 continue;
             }
 
-            if (sent && status == 401)
+            if (att == 1)
             {
                 g_Gate_Dead.store(true);
                 return;
@@ -459,33 +547,27 @@ namespace {
         if (!Gate_Sha256((const unsigned char*)payload.data(), payload.size(), digest))
             Gate_Fail("Session could not be checked. Open Dusk Launcher again.");
 
-        BCRYPT_ALG_HANDLE alg{};
-        if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0) < 0)
-            Gate_Fail("Session could not be checked. Open Dusk Launcher again.");
-
-        BCRYPT_ECCKEY_BLOB hdr{ BCRYPT_ECDSA_PUBLIC_P256_MAGIC, 32 };
-        std::vector<unsigned char> blob(sizeof(hdr) + 64);
-        memcpy(blob.data(), &hdr, sizeof(hdr));
-        memcpy(blob.data() + sizeof(hdr), kGatePub + 1, 64);
-
-        BCRYPT_KEY_HANDLE vk{};
-        bool valid = false;
-        if (BCryptImportKeyPair(alg, nullptr, BCRYPT_ECCPUBLIC_BLOB, &vk, blob.data(),
-            (ULONG)blob.size(), 0) >= 0)
-        {
-            valid = BCryptVerifySignature(vk, nullptr, digest, 32,
-                (PUCHAR)sig.data(), (ULONG)sig.size(), 0) >= 0;
-            BCryptDestroyKey(vk);
-        }
-        BCryptCloseAlgorithmProvider(alg, 0);
-
-        if (!valid)
+        if (!dusk::key::verify(digest, (const unsigned char*)sig.data(), sig.size()))
             Gate_Fail("Session signature invalid. Open Dusk Launcher again.");
 
-        // Signed and bound: arm the monotonic deadline before anything runs.
-        Gate_SetLeft(deadline - now);
+        // The token only proves who we are. Prove which binary we are too:
+        // the worker compares the .text hash against the build registry.
+        const std::string token = key + "|" + hwid + "|" + nonce + "|" + exp + "|" + part[4];
 
-        std::thread(Gate_Heartbeat, key + "|" + hwid + "|" + nonce + "|" + exp + "|" + part[4]).detach();
+        long long left = 0;
+        const int att = Gate_Attest(token, left);
+
+        if (att == 1)
+            Gate_Fail("This build is not recognised. Update through Dusk Launcher.");
+
+        if (att == 2)
+        {
+            // Server blip at launch: fall back to the token deadline and let
+            // the heartbeat retry rather than blocking a paid launch.
+            Gate_SetLeft(deadline - now);
+        }
+
+        std::thread(Gate_Heartbeat, token).detach();
         std::thread(Gate_Watchdog).detach();
 
         return true;
@@ -976,7 +1058,7 @@ static void Show_Console_Window()
 
 static void Queue_Console_Visibility()
 {
-    std::lock_guard<std::mutex> Lock(s_Console_Mutex);
+    std::lock_guard Lock(s_Console_Mutex);
     if (s_Console_Work_Pending)
         return;
 
@@ -985,7 +1067,7 @@ static void Queue_Console_Visibility()
         {
             Apply_Console_Visibility();
 
-            std::lock_guard<std::mutex> Lock(s_Console_Mutex);
+            std::lock_guard Lock(s_Console_Mutex);
             s_Console_Work_Pending = false;
         }).detach();
 }
@@ -1125,7 +1207,6 @@ std::int32_t main(std::int32_t argc, char* argv[])
         }
     }
 
-
     // Now that we're attached we can fetch the live offsets and verify them
     // against this exact client before trusting them.
     const Offsets::AutoUpdate::Result offsets_update = Offsets::AutoUpdate::Refresh();
@@ -1168,7 +1249,6 @@ std::int32_t main(std::int32_t argc, char* argv[])
     Globals::Camera.Address = Globals::Workspace.Find_First_Child_Of_Class(XS("Camera").c_str()).Address;
     auto Lightin = Globals::Datamodel.Find_First_Child_Of_Class(XS("Lighting").c_str());
     Globals::Lighting = SDK::Lighting(Lightin.Address);
-
 
     if (Globals::Datamodel.Address)
     {
@@ -1279,7 +1359,6 @@ std::int32_t main(std::int32_t argc, char* argv[])
             Tear_Down_Graphics();
             ExitProcess(0);
         }
-
 
         if (Globals::Settings::Hide_Console)
         {
