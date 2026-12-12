@@ -218,7 +218,17 @@ async function attest(request, env) {
     'UPDATE keys SET last_seen = ?, attested = ? WHERE key = ?')
     .bind(now, hash, key).run();
 
-  return json({ ok: true, exp: now + SESSION_TTL });
+  const exp = now + SESSION_TTL;
+  let sig;
+  try {
+    const payload = enc.encode(`dusk-attest-v1|${hash}|${hwid}|${exp}`);
+    sig = b64(await crypto.subtle.sign(
+      { name: 'ECDSA', hash: 'SHA-256' }, await signingKey(env), payload));
+  } catch (e) {
+    return json({ ok: false, err: `sign: ${e?.message || e}` });
+  }
+
+  return json({ ok: true, exp, sig });
 }
 
 // --- HWID reset ----------------------------------------------------------

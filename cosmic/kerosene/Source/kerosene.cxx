@@ -416,6 +416,11 @@ namespace {
         std::string hash;
         if (!Gate_Text_Hash(hash)) return 2;
 
+        // The worker lowercases the hash before matching the registry, so do
+        // the same here: the signed digest has to use identical bytes.
+        for (char& ch : hash)
+            if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+
         int status = 0;
         std::string body;
         if (!Gate_Post(L"/v1/attest", token, "{\"h\":\"" + hash + "\"}", status, body))
@@ -432,11 +437,37 @@ namespace {
         const long long now = (long long)std::time(nullptr);
         if (exp <= now) return 2;
 
+        // "ok":true alone is just text. Require the same key that signed the
+        // token to have signed hash|hwid|exp, so a spoofed reply cannot pass.
+        const size_t q = body.find("\"sig\":\"");
+        if (q == std::string::npos) return 1;
+        const size_t sig_at = q + 7;
+        const size_t sig_end = body.find('"', sig_at);
+        if (sig_end == std::string::npos || sig_end == sig_at) return 1;
+
+        const std::string sig = Gate_B64(body.substr(sig_at, sig_end - sig_at));
+        if (sig.size() != 64) return 1;
+
+        const size_t b1 = token.find('|');
+        if (b1 == std::string::npos) return 1;
+        const size_t b2 = token.find('|', b1 + 1);
+        if (b2 == std::string::npos) return 1;
+        const std::string hwid = token.substr(b1 + 1, b2 - b1 - 1);
+
+        const std::string canon =
+            "dusk-attest-v1|" + hash + "|" + hwid + "|" + std::to_string(exp);
+
+        unsigned char digest[32]{};
+        if (!Gate_Sha256((const unsigned char*)canon.data(), canon.size(), digest))
+            return 1;
+
+        if (!dusk::key::verify(digest, (const unsigned char*)sig.data(), sig.size()))
+            return 1;
+
         left = exp - now;
         Gate_SetLeft(left);
         return 0;
     }
-
     void Gate_Heartbeat(std::string token)
     {
         int misses = 0;
