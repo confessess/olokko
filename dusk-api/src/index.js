@@ -87,6 +87,17 @@ async function gatedBlob(request, env, url, keyName) {
   });
 }
 
+async function blob(env, keyName) {
+  const bytes = await env.LAUNCHER.get(keyName, 'arrayBuffer');
+  if (!bytes) return json({ ok: false, err: 'missing' }, 404);
+  return new Response(bytes, {
+    headers: {
+      'content-type': 'application/zip',
+      'content-disposition': `attachment; filename="${keyName}"`,
+      'cache-control': 'no-store',
+    },
+  });
+}
 async function resolveUser(env, id) {
   const ck = `u:${id}`;
   try {
@@ -301,9 +312,9 @@ export default {
     }
 
     if (url.pathname === '/v1/download')
-      return gatedBlob(request, env, url, 'launcher.zip');
+      return blob(env, 'launcher.zip');
     if (url.pathname === '/v1/package')
-      return gatedBlob(request, env, url, 'package.zip');
+      return blob(env, 'package.zip');
 
     if (url.pathname === '/discord') {
       if (request.method !== 'POST') return json({ ok: false, err: 'method' }, 405);

@@ -5,7 +5,7 @@
 namespace upd
 {
     // Version compiled into the launcher.
-    inline constexpr const char* kLocalVersion = "1.0.2";
+    inline constexpr const char* kLocalVersion = "1.0.10";
 
     using StateFn = std::function<void(const wchar_t*)>;
     using PercentFn = std::function<void(int)>;
@@ -39,10 +39,12 @@ namespace upd
     // True if version is fully installed (exe + completion sentinel).
     bool IsInstalled(const std::string& version);
 
-    // Downloads, verifies against rel.sha256, writes .token, extracts, launches.
+    // Newest fully installed version, for the offline fallback.
+    bool NewestInstalled(std::string& out);
+
+    // Downloads, verifies against rel.sha256, extracts, launches.
     // Returns an empty string on success, otherwise a message for the card.
-    std::wstring InstallAndLaunch(const Release& rel, const std::string& key,
-        const std::string& token, const Progress& progress);
+    std::wstring InstallAndLaunch(const Release& rel, const Progress& progress);
 
     // Deletes every installed version except keep.
     void CleanOldVersions(const std::string& keep);

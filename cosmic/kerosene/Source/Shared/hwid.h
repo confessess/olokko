@@ -9,6 +9,7 @@
 #include <string>
 
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "advapi32.lib")
 
 namespace dusk::hwid {
 
@@ -70,37 +71,14 @@ namespace dusk::hwid {
         if (GetVolumeInformationW(L"C:\\", nullptr, 0, &serial, nullptr, nullptr, nullptr, 0))
             seed.insert(seed.end(), (unsigned char*)&serial, (unsigned char*)&serial + 4);
 
-        DWORD sz = GetSystemFirmwareTable('RSMB', 0, nullptr, 0);
-        if (sz)
-        {
-            std::vector<unsigned char> buf(sz);
-            if (GetSystemFirmwareTable('RSMB', 0, buf.data(), sz))
-            {
-                bool have_uuid = false;
-                size_t off = 8;
-                while (off + 4 <= buf.size())
-                {
-                    const unsigned char type = buf[off];
-                    const unsigned char len = buf[off + 1];
-                    if (len < 4) break;
-
-                    if (type == 1 && len >= 25 && off + 24 <= buf.size() && !have_uuid)
-                    {
-                        seed.insert(seed.end(), buf.begin() + off + 8, buf.begin() + off + 24);
-                        have_uuid = true;
-                    }
-                    else if (type == 2 && len >= 8)
-                    {
-                        const std::string bs = SmbString(buf, off, len, buf[off + 7]);
-                        seed.insert(seed.end(), bs.begin(), bs.end());
-                    }
-
-                    size_t next = off + len;
-                    while (next + 1 < buf.size() && !(buf[next] == 0 && buf[next + 1] == 0)) ++next;
-                    off = next + 2;
-                }
-            }
-        }
+        // MachineGuid: unique per Windows install and readable without elevation,
+        // unlike GetSystemFirmwareTable which silently fails unelevated and made
+        // the loader and the module disagree on the same machine.
+        char guid[128]{};
+        DWORD gsz = sizeof(guid);
+        if (RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Cryptography", "MachineGuid",
+            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, nullptr, guid, &gsz) == ERROR_SUCCESS && guid[0])
+            seed.insert(seed.end(), guid, guid + strlen(guid));
 
         if (seed.empty())
             seed.push_back('x');
@@ -109,5 +87,4 @@ namespace dusk::hwid {
         if (!Sha256(seed.data(), seed.size(), digest)) return "unknown";
         return Hex(digest, 32);
     }
-
 } // namespace dusk::hwid

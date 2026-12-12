@@ -361,8 +361,32 @@ bool upd::IsInstalled(const std::string& version)
         GetFileAttributesW((dir + L"\\.ok").c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
-std::wstring upd::InstallAndLaunch(const Release& rel, const std::string& key,
-    const std::string& token, const Progress& progress)
+bool upd::NewestInstalled(std::string& out)
+{
+    const std::wstring root = RootDir() + L"\\versions";
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((root + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    bool any = false;
+    std::string best;
+    do
+    {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        const std::string v = NarrowUtf8(fd.cFileName);
+        if (!IsSafeVersion(v) || !IsInstalled(v)) continue;
+        if (!any || IsNewer(v, best))
+        {
+            best = v;
+            any = true;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+
+    if (any) out = best;
+    return any;
+}
+std::wstring upd::InstallAndLaunch(const Release& rel, const Progress& progress)
 {
     const std::wstring dir = RootDir() + L"\\versions\\" + Widen(rel.version);
     const std::wstring exe = dir + L"\\" + kExeName;
@@ -388,7 +412,7 @@ std::wstring upd::InstallAndLaunch(const Release& rel, const std::string& key,
         {
             DWORD status = 0;
             std::wstring finalUrl;
-            HINTERNET req = http.Send(L"/v1/package", status, finalUrl, Widen(token));
+            HINTERNET req = http.Send(L"/v1/package", status, finalUrl);
             if (!req) return L"Download failed";
             if (status != 200) { WinHttpCloseHandle(req); return L"Download failed"; }
             bool ok = ReadAll(req, zip, &progress, kPackageCap);
@@ -441,19 +465,6 @@ std::wstring upd::InstallAndLaunch(const Release& rel, const std::string& key,
 
 launch:
     {
-        if (!token.empty())
-        {
-            const std::wstring tokenPath = dir + L"\\.token";
-            HANDLE th = CreateFileW(tokenPath.c_str(), GENERIC_WRITE, 0, nullptr,
-                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (th != INVALID_HANDLE_VALUE)
-            {
-                DWORD w = 0;
-                WriteFile(th, token.data(), (DWORD)token.size(), &w, nullptr);
-                CloseHandle(th);
-            }
-        }
-
         STARTUPINFOW si{ sizeof(si) };
         PROCESS_INFORMATION pi{};
         if (!CreateProcessW(exe.c_str(), nullptr, nullptr, nullptr, FALSE, 0, nullptr, dir.c_str(), &si, &pi))

@@ -50,25 +50,25 @@ namespace {
     const ImU32 c_track = IM_COL32(255, 255, 255, 26);
     const ImU32 c_error = IM_COL32(238, 110, 110, 255);
 
-    enum State { StKey, StChecking, StDownloading, StVerifying, StLaunching, StError };
+    enum State { StChecking, StDownloading, StVerifying, StLaunching, StError };
 
     std::mutex         g_mu;
-    State              g_state = StKey;
-    char               g_status[128] = "Enter your key";
+    State              g_state = StChecking;
+    char               g_status[128] = "Starting";
     std::atomic<float> g_progress{ 0.f };
     std::atomic<bool>  g_done{ false };
-    bool               g_started = false;
 
-    char   g_keybuf[64] = "";
-    bool   g_keyActive = false;
-    bool   g_selAll = false;
-    ImVec2 g_boxMin{};
-    ImVec2 g_boxMax{};
-    std::string g_key;
 
-    ImVec2 g_resetMin{};
-    ImVec2 g_resetMax{};
-    std::atomic<bool> g_resetting{ false };
+
+
+
+
+
+
+
+
+
+
 
     ID3D11Device* g_dev = nullptr;
     ID3D11DeviceContext* g_ctx = nullptr;
@@ -196,20 +196,6 @@ namespace {
 
     void RunUpdate()
     {
-        SetState(StChecking, "Checking key");
-
-        std::string token;
-        auth::Profile prof;
-        const std::wstring keyErr = auth::Validate(g_key, token, prof);
-        if (!keyErr.empty())
-        {
-            SetState(StError, upd::NarrowUtf8(keyErr).c_str());
-            return;
-        }
-
-        if (auth::SaveProfile(prof))
-            auth::FetchAvatar(prof.avatar_path, upd::RootDir() + L"\\avatar.png");
-
         SetState(StChecking, "Checking for updates");
 
         upd::Release rel;
@@ -217,22 +203,16 @@ namespace {
 
         if (lr != upd::LatestResult::Ok)
         {
-            if (!upd::IsInstalled(upd::kLocalVersion))
+            std::string fallback;
+            if (!upd::NewestInstalled(fallback))
             {
                 SetState(StError, lr == upd::LatestResult::BadTag
                     ? "Malformed release tag" : "Update check failed");
                 return;
             }
             SetState(StChecking, "Update check failed - launching installed build");
-            rel.version = upd::kLocalVersion;
+            rel.version = fallback;
             rel.sha256.clear();
-        }
-        else if (!upd::IsNewer(rel.version, upd::kLocalVersion))
-        {
-            // Current or ahead: install what is compiled in. The served hash
-            // only describes rel.version, so drop it unless they match.
-            if (rel.version != upd::kLocalVersion) rel.sha256.clear();
-            rel.version = upd::kLocalVersion;
         }
 
         upd::Progress p;
@@ -251,7 +231,7 @@ namespace {
                 g_progress.store(v);
             };
 
-        const std::wstring err = upd::InstallAndLaunch(rel, g_key, token, p);
+        const std::wstring err = upd::InstallAndLaunch(rel, p);
         if (!err.empty())
         {
             SetState(StError, upd::NarrowUtf8(err).c_str());
@@ -263,126 +243,10 @@ namespace {
         g_done.store(true);
     }
 
-    // Self-service rebind for a key that is locked to an older machine.
-    void DoReset()
-    {
-        if (g_resetting.exchange(true)) return;
-
-        std::thread([]()
-            {
-                std::string hwid;
-                int left = 0;
-                const std::wstring err = auth::ResetHwid(g_key, hwid, left);
-                g_resetting.store(false);
-
-                if (!err.empty())
-                {
-                    SetState(StError, upd::NarrowUtf8(err).c_str());
-                    return;
-                }
-
-                char msg[64];
-                std::snprintf(msg, sizeof(msg), "HWID reset - %d left", left);
-                SetState(StChecking, msg);
-                RunUpdate();
-            }).detach();
-    }
-
-    void SubmitKey()
-    {
-        g_key.assign(g_keybuf);
-        while (!g_key.empty() && g_key.back() == ' ') g_key.pop_back();
-        if (g_key.empty()) return;
-        auth::SaveKey(g_key);
-        g_keyActive = false;
-        g_selAll = false;
-        SetState(StChecking, "Checking key");
-        std::thread(RunUpdate).detach();
-    }
-
-    void PasteClipboard()
-    {
-        if (!OpenClipboard(g_hwnd)) return;
-        HANDLE h = GetClipboardData(CF_TEXT);
-        if (h)
-        {
-            const char* p = (const char*)GlobalLock(h);
-            if (p)
-            {
-                if (g_selAll) { g_keybuf[0] = '\0'; g_selAll = false; }
-                size_t n = std::strlen(g_keybuf);
-                for (const char* c = p; *c && n < sizeof(g_keybuf) - 1; ++c)
-                {
-                    if (*c >= 32 && *c < 127) g_keybuf[n++] = *c;
-                }
-                g_keybuf[n] = '\0';
-                GlobalUnlock(h);
-            }
-        }
-        CloseClipboard();
-    }
-
     LRESULT WINAPI WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
     {
-        if (m == WM_CHAR && g_keyActive)
-        {
-            if (w == 13) { SubmitKey(); return 0; }
-            if (w == 8)
-            {
-                if (g_selAll) { g_keybuf[0] = '\0'; g_selAll = false; return 0; }
-                const size_t n = std::strlen(g_keybuf);
-                if (n) g_keybuf[n - 1] = '\0';
-                return 0;
-            }
-            if (w >= 32 && w < 127)
-            {
-                if (g_selAll) { g_keybuf[0] = '\0'; g_selAll = false; }
-                const size_t n = std::strlen(g_keybuf);
-                if (n < sizeof(g_keybuf) - 1)
-                {
-                    g_keybuf[n] = (char)w;
-                    g_keybuf[n + 1] = '\0';
-                }
-            }
-            return 0;
-        }
-
-        if (m == WM_KEYDOWN && g_keyActive)
-        {
-            if (GetKeyState(VK_CONTROL) & 0x8000)
-            {
-                if (w == 'V') { PasteClipboard(); return 0; }
-                if (w == 'A')
-                {
-                    g_selAll = g_keybuf[0] != '\0';
-                    return 0;
-                }
-            }
-            if (w == VK_DELETE)
-            {
-                if (g_selAll) { g_keybuf[0] = '\0'; g_selAll = false; }
-                return 0;
-            }
-        }
-
         if (m == WM_LBUTTONDOWN)
         {
-            const float mx = (float)GET_X_LPARAM(l);
-            const float my = (float)GET_Y_LPARAM(l);
-            if (mx >= g_boxMin.x && mx <= g_boxMax.x && my >= g_boxMin.y && my <= g_boxMax.y)
-            {
-                g_keyActive = true;
-                return 0;
-            }
-            if (g_resetMax.x > g_resetMin.x &&
-                mx >= g_resetMin.x && mx <= g_resetMax.x &&
-                my >= g_resetMin.y && my <= g_resetMax.y)
-            {
-                DoReset();
-                return 0;
-            }
-            g_keyActive = false;
-            g_selAll = false;
             ReleaseCapture();
             SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION, 0);
             return 0;
@@ -480,9 +344,6 @@ namespace {
         const ImVec2 o(0.f, 0.f);
         const ImVec2 b(ww, wh);
 
-        g_resetMin = ImVec2(0.f, 0.f);
-        g_resetMax = ImVec2(0.f, 0.f);
-
         ImDrawList* dl = ImGui::GetWindowDrawList();
 
         dl->AddRectFilled(o, b, c_tint, 16.f);
@@ -491,52 +352,6 @@ namespace {
             IM_COL32(255, 255, 255, 0), IM_COL32(255, 255, 255, 0));
         dl->AddRectFilled(o, ImVec2(ww, 1.f), c_hi, 16.f, ImDrawFlags_RoundCornersTop);
         dl->AddRect(o, b, c_border, 16.f, 0, 1.f);
-
-        if (st == StKey)
-        {
-            GlowWordmark(dl, ww * 0.5f, 44.f);
-
-            dl->AddRectFilled(ImVec2(ww * 0.5f - 30.f, 96.f), ImVec2(ww * 0.5f + 30.f, 98.f),
-                IM_COL32(78, 220, 199, 110), 1.f);
-
-            CenterText(dl, ww, g_font, 13.f, 112.f, c_muted, "paste your key to continue");
-
-            const float bx = (ww - kKeyWidth) * 0.5f;
-            const float by = 148.f;
-            g_boxMin = ImVec2(bx, by);
-            g_boxMax = ImVec2(bx + kKeyWidth, by + kKeyHeight);
-
-            dl->AddRectFilled(g_boxMin, g_boxMax,
-                g_keyActive ? IM_COL32(255, 255, 255, 30) : IM_COL32(255, 255, 255, 16), 9.f);
-            dl->AddRect(g_boxMin, g_boxMax,
-                g_keyActive ? c_accent : c_border, 9.f, 0, 1.f);
-
-            const float tx = bx + 14.f;
-            const float ty = by + 13.f;
-
-            if (g_selAll && g_keybuf[0])
-            {
-                const ImVec2 ts = g_font->CalcTextSizeA(16.f, FLT_MAX, 0.f, g_keybuf);
-                dl->AddRectFilled(ImVec2(tx - 2.f, ty - 2.f), ImVec2(tx + ts.x + 2.f, ty + 19.f),
-                    IM_COL32(78, 220, 199, 70), 3.f);
-            }
-
-            if (g_keybuf[0])
-                dl->AddText(g_font, 16.f, ImVec2(tx, ty), c_text, g_keybuf);
-            else
-                dl->AddText(g_font, 16.f, ImVec2(tx, ty), IM_COL32(120, 127, 138, 210), "dusk-xxxx-xxxx-xxxx");
-
-            if (g_keyActive && !g_selAll && std::fmod(ImGui::GetTime(), 1.0) < 0.5)
-            {
-                const ImVec2 ts = g_font->CalcTextSizeA(16.f, FLT_MAX, 0.f, g_keybuf);
-                const float cx = tx + ts.x + 1.f;
-                dl->AddLine(ImVec2(cx, ty), ImVec2(cx, ty + 18.f), c_text, 1.f);
-            }
-
-            CenterText(dl, ww, g_font, 12.f, 208.f, c_muted,
-                "ctrl+a select   ·   ctrl+v paste   ·   enter continue   ·   esc close");
-            return;
-        }
 
         CenterText(dl, ww, g_fontBig, 30.f, 42.f, c_accent, kWordmark);
 
@@ -547,21 +362,6 @@ namespace {
         {
             CenterText(dl, ww, g_font, 12.f, 158.f, c_muted, "press esc to close");
 
-            if (std::strcmp(status, "hwid mismatch") == 0)
-            {
-                const char* label = g_resetting.load()
-                    ? "resetting..." : "this is a new machine - reset HWID";
-
-                const ImVec2 sz = g_font->CalcTextSizeA(13.f, FLT_MAX, 0.f, label);
-                const float lx = (ww - sz.x) * 0.5f;
-                const float ly = 180.f;
-
-                g_resetMin = ImVec2(lx, ly - 2.f);
-                g_resetMax = ImVec2(lx + sz.x, ly + 17.f);
-
-                dl->AddText(g_font, 13.f, ImVec2(lx, ly), c_accent, label);
-                dl->AddLine(ImVec2(lx, ly + 16.f), ImVec2(lx + sz.x, ly + 16.f), c_accent, 1.f);
-            }
         }
 
         const float bw = 280.f;
@@ -611,13 +411,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int)
     ImGui_ImplDX11_Init(g_dev, g_ctx);
     LoadFonts();
 
-    g_key = auth::LoadKey();
-    if (!g_key.empty())
-    {
-        std::snprintf(g_keybuf, sizeof(g_keybuf), "%s", g_key.c_str());
-        g_started = true;
-        std::thread(RunUpdate).detach();
-    }
+    std::thread(RunUpdate).detach();
 
     MSG msg{};
     while (msg.message != WM_QUIT)

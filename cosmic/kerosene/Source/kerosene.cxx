@@ -103,6 +103,7 @@ namespace {
 
     // Dev machines allowed to run without a launcher token.
     const char* kDevHwid[16] = {
+        "479ea87a6587065583079d195cf82f3854a7b2f2d2e26e26f83b18598e3518092ae",
         "5e365138056da9764cb2f4a76f307a5663dc51d0546339f5be254232e6827e7a",
     };
 
@@ -472,6 +473,277 @@ namespace {
         }
     }
 
+    // ---- token acquisition -------------------------------------------------
+    // A launcher-written token is only a shortcut. The module can mint its own
+    // from the stored key, so a launcher built against an older HWID seed still
+    // works and a missing launcher is not fatal.
+
+    std::wstring Gate_RootDir()
+    {
+        wchar_t* p = nullptr;
+        size_t n = 0;
+        if (_wdupenv_s(&p, &n, L"LOCALAPPDATA") != 0 || !p) return Gate_OwnDir();
+
+        std::wstring d = p;
+        free(p);
+        d += L"\\dusk";
+        CreateDirectoryW(d.c_str(), nullptr);
+        return d;
+    }
+
+    bool Gate_Read(const std::wstring& path, std::string& out)
+    {
+        out.clear();
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+
+        char buf[1024]{};
+        DWORD rd = 0;
+        while (ReadFile(h, buf, sizeof(buf), &rd, nullptr) && rd)
+            out.append(buf, rd);
+        CloseHandle(h);
+
+        while (!out.empty() && (out.back() == '\r' || out.back() == '\n' || out.back() == ' '))
+            out.pop_back();
+        return !out.empty();
+    }
+
+    bool Gate_Write(const std::wstring& path, const std::string& data)
+    {
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        DWORD w = 0;
+        const bool ok = WriteFile(h, data.data(), (DWORD)data.size(), &w, nullptr) && w == data.size();
+        CloseHandle(h);
+        return ok;
+    }
+
+    // Token layout: key|hwid|nonce|exp|sig
+    bool Gate_Token_Part(const std::string& token, int index, std::string& out)
+    {
+        size_t at = 0;
+        for (int i = 0; i < index; ++i)
+        {
+            at = token.find('|', at);
+            if (at == std::string::npos) return false;
+            ++at;
+        }
+        const size_t end = token.find('|', at);
+        if (end == std::string::npos) return false;
+        out = token.substr(at, end - at);
+        return true;
+    }
+
+    std::string Gate_JStr(const std::string& body, const char* name)
+    {
+        const std::string needle = std::string("\"") + name + "\":\"";
+        size_t p = body.find(needle);
+        if (p == std::string::npos) return {};
+        p += needle.size();
+        const size_t q = body.find('"', p);
+        if (q == std::string::npos) return {};
+        return body.substr(p, q - p);
+    }
+
+    std::string Gate_JNum(const std::string& body, const char* name)
+    {
+        const std::string needle = std::string("\"") + name + "\":";
+        size_t p = body.find(needle);
+        if (p == std::string::npos) return {};
+        p += needle.size();
+        while (p < body.size() && body[p] == ' ') ++p;
+        size_t q = p;
+        while (q < body.size() && body[q] >= '0' && body[q] <= '9') ++q;
+        return body.substr(p, q - p);
+    }
+
+    bool Gate_Usable(const std::string& token, const std::string& self)
+    {
+        std::string hwid, exp;
+        if (!Gate_Token_Part(token, 1, hwid) || hwid != self) return false;
+        if (!Gate_Token_Part(token, 3, exp)) return false;
+        return std::atoll(exp.c_str()) > (long long)std::time(nullptr) + 60;
+    }
+
+    bool Gate_From_Launcher(const std::string& self, std::string& token)
+    {
+        const std::wstring paths[2] = { Gate_RootDir() + L"\\.token", Gate_OwnDir() + L"\\.token" };
+        for (const std::wstring& p : paths)
+        {
+            std::string raw;
+            if (!Gate_Read(p, raw)) continue;
+            if (!Gate_Usable(raw, self)) continue;
+            token = raw;
+            return true;
+        }
+        return false;
+    }
+
+    char s_Gate_Key[64]{};
+    bool s_Gate_KeyOk = false;
+
+    LRESULT CALLBACK Gate_Key_Wnd(HWND w, UINT m, WPARAM wp, LPARAM lp)
+    {
+        switch (m)
+        {
+        case WM_CREATE:
+        {
+            HWND ed = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                20, 62, 300, 24, w, (HMENU)1, nullptr, nullptr);
+            HWND bt = CreateWindowExW(0, L"BUTTON", L"Continue",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                236, 100, 84, 26, w, (HMENU)2, nullptr, nullptr);
+            SendMessageW(ed, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), TRUE);
+            SendMessageW(bt, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), TRUE);
+            SetFocus(ed);
+            return 0;
+        }
+        case WM_COMMAND:
+            if (LOWORD(wp) == 2)
+            {
+                GetDlgItemTextA(w, 1, s_Gate_Key, (int)sizeof(s_Gate_Key));
+                s_Gate_KeyOk = s_Gate_Key[0] != 0;
+                if (s_Gate_KeyOk) DestroyWindow(w);
+            }
+            return 0;
+        case WM_CLOSE:
+            DestroyWindow(w);
+            return 0;
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+        case WM_PAINT:
+        {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(w, &ps);
+            RECT r{ 20, 16, 320, 40 };
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, RGB(20, 20, 20));
+            DrawTextA(dc, "Enter your Dusk key", -1, &r, DT_LEFT | DT_SINGLELINE);
+            r.top = 36;
+            r.bottom = 56;
+            SetTextColor(dc, RGB(110, 110, 110));
+            DrawTextA(dc, "DUSK-XXXX-XXXX-XXXX", -1, &r, DT_LEFT | DT_SINGLELINE);
+            EndPaint(w, &ps);
+            return 0;
+        }
+        }
+        return DefWindowProcW(w, m, wp, lp);
+    }
+
+    bool Gate_Key_Window(std::string& out)
+    {
+        s_Gate_Key[0] = 0;
+        s_Gate_KeyOk = false;
+
+        WNDCLASSEXW wc{ sizeof(wc) };
+        wc.lpfnWndProc = Gate_Key_Wnd;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+        wc.lpszClassName = L"dusk_gate_key";
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        RegisterClassExW(&wc);
+
+        const int W = 356, H = 150;
+        const int x = (GetSystemMetrics(SM_CXSCREEN) - W) / 2;
+        const int y = (GetSystemMetrics(SM_CYSCREEN) - H) / 2;
+
+        HWND w = CreateWindowExW(WS_EX_TOPMOST, L"dusk_gate_key", L"dusk",
+            WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, W, H,
+            nullptr, nullptr, wc.hInstance, nullptr);
+        if (!w) return false;
+
+        ShowWindow(w, SW_SHOW);
+        SetForegroundWindow(w);
+
+        MSG msg{};
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+        {
+            if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN)
+            {
+                SendMessageW(w, WM_COMMAND, MAKEWPARAM(2, BN_CLICKED), 0);
+                continue;
+            }
+            if (!IsDialogMessageW(w, &msg))
+            {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        if (!s_Gate_KeyOk) return false;
+        out = s_Gate_Key;
+        return true;
+    }
+
+    bool Gate_Reset(const std::string& key, const std::string& self)
+    {
+        const std::string payload = "{\"key\":\"" + key + "\",\"hwid\":\"" + self + "\"}";
+        int status = 0;
+        std::string body;
+        if (!Gate_Post(L"/v1/reset", std::string(), payload, status, body)) return false;
+        return status == 200 && body.find("\"ok\":true") != std::string::npos;
+    }
+    void Gate_Self_Auth(const std::string& self, std::string& token)
+    {
+        const std::wstring keyPath = Gate_RootDir() + L"\\key.txt";
+
+        std::string key;
+        Gate_Read(keyPath, key);
+
+        if (key.empty())
+        {
+            if (!Gate_Key_Window(key))
+                Gate_Fail("No key. Run Dusk Launcher or enter a key.");
+            Gate_Write(keyPath, key);
+        }
+
+        const std::string nonce = std::to_string((long long)std::time(nullptr)) +
+            std::to_string((unsigned long long)GetTickCount64());
+        const std::string payload = "{\"key\":\"" + key + "\",\"hwid\":\"" + self +
+            "\",\"nonce\":\"" + nonce + "\"}";
+
+        int status = 0;
+        std::string body;
+        if (!Gate_Post(L"/v1/validate", std::string(), payload, status, body))
+            Gate_Fail("Could not reach the server. Check your connection.");
+
+        if (body.find("\"ok\":true") == std::string::npos)
+        {
+            const std::string err = Gate_JStr(body, "err");
+            if (err == "hwid mismatch")
+            {
+                const int pick = MessageBoxA(nullptr,
+                    ("This key is bound to another machine.\n\nHWID: " + self +
+                        "\n\nReset it to this machine?").c_str(),
+                    "dusk", MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND);
+                if (pick == IDYES)
+                {
+                    if (!Gate_Reset(key, self))
+                        Gate_Fail("HWID reset failed. Try again later.");
+                    Gate_Self_Auth(self, token);
+                    return;
+                }
+                Gate_Fail(("This key is bound to another machine.\n\nHWID: " + self).c_str());
+            }
+            if (err == "rate limited")
+                Gate_Fail("Too many attempts. Wait a minute and retry.");
+
+            Gate_Write(keyPath, std::string());
+            Gate_Fail(("Key rejected: " + err + "\n\nEnter another key.").c_str());
+        }
+
+        const std::string exp = Gate_JNum(body, "exp");
+        const std::string sig = Gate_JStr(body, "sig");
+        if (exp.empty() || sig.empty())
+            Gate_Fail("Bad response from the server. Retry.");
+
+        token = key + "|" + self + "|" + nonce + "|" + exp + "|" + sig;
+        Gate_Write(Gate_RootDir() + L"\\.token", token);
+    }
     bool Loader_Gate()
     {
         const std::string self = Gate_Hwid();
@@ -482,19 +754,9 @@ namespace {
             return true;
         }
 
-        const std::wstring path = Gate_OwnDir() + L"\\.token";
-
-        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-            OPEN_EXISTING, 0, nullptr);
-        if (h == INVALID_HANDLE_VALUE)
-            Gate_Fail(("Run Dusk Launcher to start dusk.\n\nHWID: " + self).c_str());
-
         std::string raw;
-        char buf[1024]{};
-        DWORD read = 0;
-        while (ReadFile(h, buf, sizeof(buf), &read, nullptr) && read)
-            raw.append(buf, read);
-        CloseHandle(h);
+        if (!Gate_From_Launcher(self, raw))
+            Gate_Self_Auth(self, raw);
 
         std::vector<std::string> part;
         size_t start = 0;
