@@ -1,4 +1,4 @@
-#include "Driver.h"
+﻿#include "Driver.h"
 #include "core/memory/Memory.h"
 #include "Core/WebAuth/skStr.h"
 
@@ -57,7 +57,7 @@ extern "C" intptr_t Driver_ReadVirtualMemory(
     PVOID BaseAddress,
     PVOID Buffer,
     ULONG NumberOfBytesToRead,
-    PULONG NumberOfBytesRead
+    SIZE_T* NumberOfBytesRead
 )
 {
     BOOL ok = ReadProcessMemory(
@@ -65,7 +65,7 @@ extern "C" intptr_t Driver_ReadVirtualMemory(
         BaseAddress,
         Buffer,
         NumberOfBytesToRead,
-        reinterpret_cast<SIZE_T*>(NumberOfBytesRead));
+        NumberOfBytesRead);
     return ok ? 0 : -1;
 }
 
@@ -74,7 +74,7 @@ extern "C" intptr_t Driver_WriteVirtualMemory(
     PVOID BaseAddress,
     PVOID Buffer,
     ULONG NumberOfBytesToWrite,
-    PULONG NumberOfBytesWritten
+    SIZE_T* NumberOfBytesWritten
 )
 {
     BOOL ok = WriteProcessMemory(
@@ -82,7 +82,7 @@ extern "C" intptr_t Driver_WriteVirtualMemory(
         BaseAddress,
         Buffer,
         NumberOfBytesToWrite,
-        reinterpret_cast<SIZE_T*>(NumberOfBytesWritten));
+        NumberOfBytesWritten);
     return ok ? 0 : -1;
 }
 
@@ -217,7 +217,7 @@ bool Driver_t::Attach_Process(const std::string& Process_Name)
         CloseHandle(Process_Handle);
     Process_Handle = Process;
     Process_ID = pid;
-    // CallGate / InstanceCreate use Jewsploit g_Memory — keep it on the same process.
+    // CallGate / InstanceCreate use Jewsploit g_Memory â€” keep it on the same process.
     g_Memory.Attach(pid);
     return true;
 }
@@ -237,7 +237,7 @@ std::string Driver_t::Read_String(std::uint64_t Address)
         return XS("Unknown").c_str();
 
     std::vector<char> Buffer(static_cast<std::size_t>(String_Length) + 1u, 0);
-    ULONG got = 0;
+    SIZE_T got = 0;
     const intptr_t status = Driver_ReadVirtualMemory(Process_Handle, reinterpret_cast<void*>(String_Address),
         Buffer.data(), static_cast<ULONG>(Buffer.size()), &got);
     if (status != 0 || got == 0)
@@ -322,7 +322,7 @@ std::size_t Driver_t::ReadRaw(std::uint64_t Address, void* Buffer, std::size_t S
         reinterpret_cast<void*>(Address),
         Buffer,
         static_cast<ULONG>(Size),
-        reinterpret_cast<PULONG>(&Read));
+        &Read);
     return static_cast<std::size_t>(Read);
 }
 
@@ -334,7 +334,7 @@ std::size_t Driver_t::WriteRaw(std::uint64_t Address, const void* Buffer, std::s
         reinterpret_cast<void*>(Address),
         (void*)Buffer,
         static_cast<ULONG>(Size),
-        reinterpret_cast<PULONG>(&Written));
+        &Written);
     return static_cast<std::size_t>(Written);
 }
 

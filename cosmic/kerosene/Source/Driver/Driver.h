@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include <cstdint>
 #include <windows.h>
 #include <TlHelp32.h>
@@ -11,7 +11,7 @@ extern "C" intptr_t Driver_ReadVirtualMemory(
     PVOID BaseAddress,
     PVOID Buffer,
     ULONG NumberOfBytesToRead,
-    PULONG NumberOfBytesRead
+    SIZE_T* NumberOfBytesRead
 );
 
 extern "C" intptr_t Driver_WriteVirtualMemory(
@@ -19,7 +19,7 @@ extern "C" intptr_t Driver_WriteVirtualMemory(
     PVOID BaseAddress,
     PVOID Buffer,
     ULONG NumberOfBytesToWrite,
-    PULONG NumberOfBytesWritten
+    SIZE_T* NumberOfBytesWritten
 );
 
 union RbxStringData {
