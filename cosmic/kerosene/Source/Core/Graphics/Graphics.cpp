@@ -100,6 +100,41 @@ namespace
         return ctx.hwnd;
     }
 
+    // Only one overlay at a time: a second launch kills the running one and waits
+    // for its mutex, then continues.
+    void Ensure_Single_Instance()
+    {
+        static HANDLE mutex = nullptr;
+        if (mutex)
+            return;
+
+        mutex = CreateMutexW(nullptr, TRUE, L"Local\\dusk_overlay_instance");
+        if (!mutex || GetLastError() != ERROR_ALREADY_EXISTS)
+            return;
+
+        const DWORD self = GetCurrentProcessId();
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != INVALID_HANDLE_VALUE)
+        {
+            PROCESSENTRY32W pe{};
+            pe.dwSize = sizeof(pe);
+            if (Process32FirstW(snap, &pe))
+            {
+                do
+                {
+                    if (pe.th32ProcessID == self) continue;
+                    if (_wcsicmp(pe.szExeFile, L"Dusk.exe") != 0) continue;
+                    HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID);
+                    if (!h) continue;
+                    TerminateProcess(h, 0);
+                    WaitForSingleObject(h, 3000);
+                    CloseHandle(h);
+                } while (Process32NextW(snap, &pe));
+            }
+            CloseHandle(snap);
+        }
+        WaitForSingleObject(mutex, 3000);
+    }
     bool Is_Roblox_Or_Overlay_Fg(HWND overlay)
     {
         const HWND fg = GetForegroundWindow();
@@ -266,6 +301,8 @@ Graphics::~Graphics() { Destroy_Imgui(); Destroy_Window(); Destroy_Device(); }
 
 bool Graphics::Create_Window()
 {
+    Ensure_Single_Instance();
+
     static const std::string cls_name = XS("Module");
     Detail->WindowClass.cbSize = sizeof(Detail->WindowClass);
     Detail->WindowClass.style = CS_CLASSDC;
@@ -292,6 +329,9 @@ bool Graphics::Create_Window()
         SetLayeredWindowAttributes(Detail->Window, RGB(0, 0, 0), BYTE(255), LWA_ALPHA);
         const MARGINS margins{ -1, -1, -1, -1 };
         DwmExtendFrameIntoClientArea(Detail->Window, &margins);
+        // Owned by Roblox: minimising the game takes the overlay with it.
+        if (HWND owner = Find_Roblox_Hwnd())
+            SetWindowLongPtrA(Detail->Window, GWLP_HWNDPARENT, (LONG_PTR)owner);
         // Stay hidden until Roblox is the foreground window.
         ShowWindow(Detail->Window, SW_HIDE);
         UpdateWindow(Detail->Window);
@@ -793,11 +833,19 @@ void Graphics::Start_Render()
 
     if (Detail && Detail->Window)
     {
-        const bool game_fg = Is_Roblox_Or_Overlay_Fg(Detail->Window);
+        // Re-assert the owner if Roblox restarted under us.
+        static HWND s_owner = nullptr;
+        if (HWND rb_owner = Find_Roblox_Hwnd(); rb_owner && rb_owner != s_owner)
+        {
+            s_owner = rb_owner;
+            SetWindowLongPtrA(Detail->Window, GWLP_HWNDPARENT, (LONG_PTR)rb_owner);
+        }
+        const HWND rb_win = Find_Roblox_Hwnd();
+        const bool game_fg = Is_Roblox_Or_Overlay_Fg(Detail->Window) && (!rb_win || !IsIconic(rb_win));
         // Visible while Roblox/overlay is in front, while typing, or for a short
         // post-Inject window so the menu actually appears even if title detect lags.
         static const ULONGLONG s_boot = GetTickCount64();
-        const bool boot_grace = Running && (GetTickCount64() - s_boot) < 20000ull;
+        const bool boot_grace = Running && (GetTickCount64() - s_boot) < 4000ull;
         static ULONGLONG s_unfocused_at = 0;
         if (game_fg || want_text || boot_grace)
             s_unfocused_at = 0;

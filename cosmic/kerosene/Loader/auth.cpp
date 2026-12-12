@@ -7,6 +7,7 @@
 #include <string>
 
 #include "../Source/Shared/pubkey.h"
+#include "../Source/Shared/hwid.h"
 
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "bcrypt.lib")
@@ -226,50 +227,7 @@ bool auth::SaveKey(const std::string& key)
 
 std::string auth::Hwid()
 {
-    std::vector<unsigned char> seed;
-
-    DWORD serial = 0;
-    if (GetVolumeInformationW(L"C:\\", nullptr, 0, &serial, nullptr, nullptr, nullptr, 0))
-        seed.insert(seed.end(), (unsigned char*)&serial, (unsigned char*)&serial + 4);
-
-    DWORD sz = GetSystemFirmwareTable('RSMB', 0, nullptr, 0);
-    if (sz)
-    {
-        std::vector<unsigned char> buf(sz);
-        if (GetSystemFirmwareTable('RSMB', 0, buf.data(), sz))
-        {
-            bool have_uuid = false;
-            size_t off = 8;
-            while (off + 4 <= buf.size())
-            {
-                const unsigned char type = buf[off];
-                const unsigned char len = buf[off + 1];
-                if (len < 4) break;
-
-                if (type == 1 && len >= 25 && off + 24 <= buf.size() && !have_uuid)
-                {
-                    seed.insert(seed.end(), buf.begin() + off + 8, buf.begin() + off + 24);
-                    have_uuid = true;
-                }
-                else if (type == 2 && len >= 8)
-                {
-                    const std::string bs = SmbString(buf, off, len, buf[off + 7]);
-                    seed.insert(seed.end(), bs.begin(), bs.end());
-                }
-
-                size_t next = off + len;
-                while (next + 1 < buf.size() && !(buf[next] == 0 && buf[next + 1] == 0)) ++next;
-                off = next + 2;
-            }
-        }
-    }
-
-    if (seed.empty())
-        seed.push_back('x');
-
-    unsigned char digest[32]{};
-    if (!Sha256(seed.data(), seed.size(), digest)) return "unknown";
-    return Hex(digest, 32);
+    return dusk::hwid::Compute();
 }
 
 std::wstring auth::Validate(const std::string& key, std::string& outToken, auth::Profile& outProfile)

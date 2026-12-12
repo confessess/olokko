@@ -97,6 +97,7 @@
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
 #include "Shared/pubkey.h"
+#include "Shared/hwid.h"
 
 namespace {
 
@@ -226,50 +227,7 @@ namespace {
     // a processor swap should not cost a customer a key.
     std::string Gate_Hwid()
     {
-        std::vector<unsigned char> seed;
-
-        DWORD serial = 0;
-        if (GetVolumeInformationW(L"C:\\", nullptr, 0, &serial, nullptr, nullptr, nullptr, 0))
-            seed.insert(seed.end(), (unsigned char*)&serial, (unsigned char*)&serial + 4);
-
-        DWORD sz = GetSystemFirmwareTable('RSMB', 0, nullptr, 0);
-        if (sz)
-        {
-            std::vector<unsigned char> buf(sz);
-            if (GetSystemFirmwareTable('RSMB', 0, buf.data(), sz))
-            {
-                bool have_uuid = false;
-                size_t off = 8;
-                while (off + 4 <= buf.size())
-                {
-                    const unsigned char type = buf[off];
-                    const unsigned char len = buf[off + 1];
-                    if (len < 4) break;
-
-                    if (type == 1 && len >= 25 && off + 24 <= buf.size() && !have_uuid)
-                    {
-                        seed.insert(seed.end(), buf.begin() + off + 8, buf.begin() + off + 24);
-                        have_uuid = true;
-                    }
-                    else if (type == 2 && len >= 8)
-                    {
-                        const std::string bs = Gate_SmbString(buf, off, len, buf[off + 7]);
-                        seed.insert(seed.end(), bs.begin(), bs.end());
-                    }
-
-                    size_t next = off + len;
-                    while (next + 1 < buf.size() && !(buf[next] == 0 && buf[next + 1] == 0)) ++next;
-                    off = next + 2;
-                }
-            }
-        }
-
-        if (seed.empty())
-            seed.push_back('x');
-
-        unsigned char digest[32]{};
-        if (!Gate_Sha256(seed.data(), seed.size(), digest)) return "unknown";
-        return Gate_Hex(digest, 32);
+        return dusk::hwid::Compute();
     }
 
     [[noreturn]] void Gate_Fail(const char* why)
@@ -561,6 +519,17 @@ namespace {
         const std::string& exp = part[3];
         const std::string sig = Gate_B64(part[4]);
 
+        {
+            HANDLE dh = CreateFileW((Gate_OwnDir() + L"\\hwid_debug.txt").c_str(),
+                GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (dh != INVALID_HANDLE_VALUE)
+            {
+                const std::string both = "token=" + hwid + "\nself=" + self + "\n";
+                DWORD w = 0;
+                WriteFile(dh, both.data(), (DWORD)both.size(), &w, nullptr);
+                CloseHandle(dh);
+            }
+        }
         if (hwid != self)
             Gate_Fail("This session belongs to another machine.\n\nOpen Dusk Launcher here.");
 
