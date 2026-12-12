@@ -326,7 +326,7 @@ bool Graphics::Create_Window()
         // black. DwmExtendFrameIntoClientArea enables per-pixel alpha so only the
         // ImGui chrome is visible over the game. AntiAliasedFill is off in Create_Imgui
         // to avoid grey wedges in the rounded menu corners.
-        SetLayeredWindowAttributes(Detail->Window, RGB(0, 0, 0), BYTE(255), LWA_ALPHA);
+        SetLayeredWindowAttributes(Detail->Window, RGB(0, 0, 0), BYTE(255), LWA_ALPHA | LWA_COLORKEY);
         const MARGINS margins{ -1, -1, -1, -1 };
         DwmExtendFrameIntoClientArea(Detail->Window, &margins);
         // Owned by Roblox: minimising the game takes the overlay with it.
