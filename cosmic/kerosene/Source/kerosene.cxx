@@ -369,7 +369,7 @@ namespace {
         return false;
     }
 
-    // 0 = attested, 1 = rejected, 2 = could not reach the server.
+    // 0 = attested, 1 = rejected, 2 = could not reach the server, 3 = hwid mismatch.
     int Gate_Attest(const std::string& token, long long& left)
     {
         std::string hash;
@@ -385,7 +385,11 @@ namespace {
         if (!Gate_Post(L"/v1/attest", token, "{\"h\":\"" + hash + "\"}", status, body))
             return 2;
 
-        if (status == 401 || status == 403) return 1;
+        if (status == 401 || status == 403)
+        {
+            if (body.find("\"err\":\"hwid\"") != std::string::npos) return 3;
+            return 1;
+        }
         if (status != 200) return 2;
         if (body.find("\"ok\":true") == std::string::npos) return 1;
 
@@ -819,7 +823,28 @@ namespace {
         long long left = 0;
         const int att = Gate_Attest(token, left);
 
-        if (att == 1)
+        if (att == 3)
+        {
+            // The server no longer matches this session to the machine (a reset,
+            // or a cleared binding). Drop the cached token, re-run the key path so
+            // the machine binds again, then attest once with the fresh token.
+            const std::wstring tp[2] = { Gate_RootDir() + L"\\.token", Gate_OwnDir() + L"\\.token" };
+            for (const std::wstring& p : tp) DeleteFileW(p.c_str());
+
+            std::string fresh;
+            Gate_Self_Auth(self, fresh);
+
+            std::string h2, e2;
+            if (!Gate_Token_Part(fresh, 1, h2) || h2 != self || !Gate_Token_Part(fresh, 3, e2))
+                Gate_Fail("Session could not be renewed. Start dusk again.");
+
+            long long left2 = 0;
+            if (Gate_Attest(fresh, left2) != 0)
+                Gate_Fail("This build is not recognised. Update through Dusk Launcher.");
+
+            Gate_SetLeft(std::atoll(e2.c_str()) - now);
+        }
+        else if (att == 1)
             Gate_Fail("This build is not recognised. Update through Dusk Launcher.");
 
         if (att == 2)
