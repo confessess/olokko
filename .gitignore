@@ -18,3 +18,8 @@
 # misc
 *.log
 offsets.txt
+# packaging scratch
+_chk/
+_verify/
+*.zip
+.wrangler/
