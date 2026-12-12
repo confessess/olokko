@@ -518,7 +518,7 @@ namespace {
     {
         const std::string self = Gate_Hwid();
 
-        if (Gate_IsDev(self))
+        if (false && Gate_IsDev(self))
         {
             Gate_SetLeft(60LL * 60 * 24 * 365);
             return true;
