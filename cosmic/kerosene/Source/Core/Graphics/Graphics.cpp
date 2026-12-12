@@ -3,6 +3,7 @@
 #include <chrono>
 #include <thread>
 #include <d3d11.h>
+#include <dxgi1_2.h>
 #include <wincodec.h>
 #include <vector>
 #include <string>
@@ -181,6 +182,7 @@ namespace
 
     // Single place that writes the click-through bit, and only when it actually changes.
     // SetWindowPos(FRAMECHANGED) every frame at 120 Hz is otherwise wasted work.
+
     void Set_Click_Through(HWND wnd, bool click_through)
     {
         const int want = click_through ? 1 : 0;
@@ -219,6 +221,13 @@ LRESULT CALLBACK WndProc(HWND Hwnd, UINT Msg, WPARAM WParam, LPARAM LParam)
 
     switch (Msg)
     {
+    case WM_NCHITTEST:
+        // Only live UI takes clicks. Everything else falls through to whatever
+        // is underneath, including the taskbar and the game.
+        {
+        }
+        if (g_ex_click_through == 1) return HTTRANSPARENT;
+        return HTCLIENT;
     case WM_SYSCOMMAND:
         if ((WParam & 0xfff0) == SC_KEYMENU) return 0;
         break;
@@ -314,10 +323,12 @@ bool Graphics::Create_Window()
     RegisterClassExA(&Detail->WindowClass);
 
     Detail->Window = CreateWindowExA(
-        WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW,
         Detail->WindowClass.lpszClassName, cls_name.c_str(), WS_POPUP,
         0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN),
         0, 0, Detail->WindowClass.hInstance, 0);
+
+    if (Detail->Window) SetLayeredWindowAttributes(Detail->Window, 0, 255, LWA_ALPHA);
 
     bool created = Detail->Window != nullptr;
     if (created)
@@ -326,12 +337,11 @@ bool Graphics::Create_Window()
         // black. DwmExtendFrameIntoClientArea enables per-pixel alpha so only the
         // ImGui chrome is visible over the game. AntiAliasedFill is off in Create_Imgui
         // to avoid grey wedges in the rounded menu corners.
-        SetLayeredWindowAttributes(Detail->Window, RGB(0, 0, 0), BYTE(255), LWA_ALPHA | LWA_COLORKEY);
-        const MARGINS margins{ -1, -1, -1, -1 };
-        DwmExtendFrameIntoClientArea(Detail->Window, &margins);
+        // Transparency comes from the premultiplied flip-model swapchain; a
+        // layered window with an attached swapchain ignores LWA_COLORKEY, so
+        // DwmExtendFrameIntoClientArea(Detail->Window, &margins);
         // Owned by Roblox: minimising the game takes the overlay with it.
-        if (HWND owner = Find_Roblox_Hwnd())
-            SetWindowLongPtrA(Detail->Window, GWLP_HWNDPARENT, (LONG_PTR)owner);
+        // owner applied after the swapchain exists (cross-process owner breaks CreateSwapChainForHwnd)
         // Stay hidden until Roblox is the foreground window.
         ShowWindow(Detail->Window, SW_HIDE);
         UpdateWindow(Detail->Window);
@@ -341,39 +351,99 @@ bool Graphics::Create_Window()
 
 bool Graphics::Create_Device()
 {
-    DXGI_SWAP_CHAIN_DESC sd{};
-    sd.BufferCount = 2;
-    sd.BufferDesc.RefreshRate.Numerator = 60;
-    sd.BufferDesc.RefreshRate.Denominator = 1;
-    sd.BufferDesc.Width = 0;
-    sd.BufferDesc.Height = 0;
-    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    sd.OutputWindow = Detail->Window;
-    sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-    sd.Windowed = 1;
-    sd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
-    sd.SampleDesc.Count = 1;
-    sd.SampleDesc.Quality = 0;
-    // Neverlose blur samples the back buffer, so it has to be a shader resource too.
-    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT;
-
     D3D_FEATURE_LEVEL fl;
     const D3D_FEATURE_LEVEL fll[2] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
-    HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
-        fll, 2, D3D11_SDK_VERSION, &sd, &Detail->SwapChain, &Detail->Device, &fl, &Detail->DeviceContext);
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        fll, 2, D3D11_SDK_VERSION, &Detail->Device, &fl, &Detail->DeviceContext);
 
     if (hr == DXGI_ERROR_UNSUPPORTED)
-        hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
-            fll, 2, D3D11_SDK_VERSION, &sd, &Detail->SwapChain, &Detail->Device, &fl, &Detail->DeviceContext);
+        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            fll, 2, D3D11_SDK_VERSION, &Detail->Device, &fl, &Detail->DeviceContext);
 
-    if (hr != S_OK)
+    if (hr != S_OK || !Detail->Device) {
         MessageBoxA(nullptr, XS("This software can not run on your computer.").c_str(), XS("Critical Problem").c_str(), MB_ICONERROR | MB_OK);
+        return false;
+    }
+
+    if (!Detail->Window || !IsWindow(Detail->Window)) { MessageBoxA(nullptr, "no window", XS("dusk").c_str(), MB_ICONERROR); return false; }
+
+    IDXGIDevice* dxdev = nullptr;
+    IDXGIAdapter* adapter = nullptr;
+    IDXGIFactory2* factory = nullptr;
+    IDXGISwapChain1* sc1 = nullptr;
+
+    if (FAILED(Detail->Device->QueryInterface(IID_PPV_ARGS(&dxdev))) || !dxdev) return false;
+    if (FAILED(dxdev->GetAdapter(&adapter)) || !adapter) { dxdev->Release(); return false; }
+    if (FAILED(adapter->GetParent(IID_PPV_ARGS(&factory))) || !factory) { adapter->Release(); dxdev->Release(); return false; }
+
+    DXGI_SWAP_CHAIN_DESC1 sd{};
+    RECT rc{};
+    GetClientRect(Detail->Window, &rc);
+    sd.Width = (UINT)(rc.right > rc.left ? rc.right - rc.left : GetSystemMetrics(SM_CXSCREEN));
+    sd.Height = (UINT)(rc.bottom > rc.top ? rc.bottom - rc.top : GetSystemMetrics(SM_CYSCREEN));
+    sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    sd.Stereo = FALSE;
+    sd.SampleDesc.Count = 1;
+    sd.SampleDesc.Quality = 0;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.BufferCount = 2;
+    // CreateSwapChainForHwnd rejects every AlphaMode except IGNORE, so a chain
+    // attached to an HWND can never blend. Composition chains are the only
+    // supported route, and they require STRETCH plus FLIP_SEQUENTIAL.
+    sd.Scaling = DXGI_SCALING_STRETCH;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    sd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+    sd.Flags = 0;
+
+    hr = factory->CreateSwapChainForComposition(Detail->Device, &sd, nullptr, &sc1);
+    if (FAILED(hr) || !sc1)
+    {
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "Swapchain failed. HRESULT 0x%08lX", (unsigned long)hr);
+        MessageBoxA(nullptr, msg, XS("dusk").c_str(), MB_ICONERROR | MB_OK);
+        factory->Release();
+        adapter->Release();
+        dxdev->Release();
+        return false;
+    }
+
+    if (FAILED(DCompositionCreateDevice(dxdev, __uuidof(IDCompositionDevice), (void**)&Detail->DComp)) || !Detail->DComp)
+    {
+        MessageBoxA(nullptr, "DComp device failed", XS("dusk").c_str(), MB_ICONERROR | MB_OK);
+        factory->Release(); adapter->Release(); dxdev->Release();
+        return false;
+    }
+    if (FAILED(Detail->DComp->CreateTargetForHwnd(Detail->Window, TRUE, &Detail->DCompTarget)) || !Detail->DCompTarget)
+    {
+        MessageBoxA(nullptr, "DComp target failed", XS("dusk").c_str(), MB_ICONERROR | MB_OK);
+        factory->Release(); adapter->Release(); dxdev->Release();
+        return false;
+    }
+    if (FAILED(Detail->DComp->CreateVisual(&Detail->Visual)) || !Detail->Visual)
+    {
+        MessageBoxA(nullptr, "DComp visual failed", XS("dusk").c_str(), MB_ICONERROR | MB_OK);
+        factory->Release(); adapter->Release(); dxdev->Release();
+        return false;
+    }
+    Detail->Visual->SetContent(sc1);
+    Detail->DCompTarget->SetRoot(Detail->Visual);
+    Detail->DComp->Commit();
+
+    factory->Release();
+    adapter->Release();
+    dxdev->Release();
+    if (FAILED(hr) || !sc1) return false;
+
+    Detail->SwapChain = sc1;
+    if (HWND owner = Find_Roblox_Hwnd())
+        SetWindowLongPtrA(Detail->Window, GWLP_HWNDPARENT, (LONG_PTR)owner);
 
     ID3D11Texture2D* bb = nullptr;
     Detail->SwapChain->GetBuffer(0, IID_PPV_ARGS(&bb));
     bool dev_ok = false;
     if (bb) {
         Detail->Device->CreateRenderTargetView(bb, nullptr, &Detail->GraphicsTargetView);
+        Detail->Device->CreateShaderResourceView(bb, nullptr, &Detail->GraphicsTargetSrv);
         bb->Release();
         Chams::Init(Detail->Device, Detail->DeviceContext);
         RivalsSkinUI::InitThumbs(Detail->Device);
@@ -529,6 +599,10 @@ void Graphics::Destroy_Device()
     LogoOverlay::Shutdown();
     Chams::Shutdown();
     if (Detail->GraphicsTargetView) Detail->GraphicsTargetView->Release();
+    if (Detail->GraphicsTargetSrv)  Detail->GraphicsTargetSrv->Release();
+    if (Detail->Visual)             { Detail->Visual->SetContent(nullptr); Detail->Visual->Release(); Detail->Visual = nullptr; }
+    if (Detail->DCompTarget)        { Detail->DCompTarget->Release(); Detail->DCompTarget = nullptr; }
+    if (Detail->DComp)              { Detail->DComp->Release(); Detail->DComp = nullptr; }
     if (Detail->SwapChain)          Detail->SwapChain->Release();
     if (Detail->DeviceContext)      Detail->DeviceContext->Release();
     if (Detail->Device)             Detail->Device->Release();
@@ -710,7 +784,7 @@ void Graphics::Start_Render()
         || last_explorer_mouse != explorer_mouse || last_want_text != want_text
         || last_capture != capture)
     {
-        LONG exStyle = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE;
+        LONG exStyle = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE;
         // NOACTIVATE keeps Roblox foreground so a click on the menu doesn't hide it.
         if (want_text)
             exStyle &= ~WS_EX_NOACTIVATE;
@@ -881,8 +955,7 @@ void Graphics::Start_Render()
     if (Detail && Detail->Window)
     {
         ImGuiIO& io = ImGui::GetIO();
-        const bool im_wants = Running && (io.WantCaptureMouse || io.WantCaptureMouseUnlessPopupClose);
-        const bool capture_now = im_wants || Cursor_Over_Interactive() ||
+        const bool capture_now = Cursor_Over_Interactive() ||
             ImGui::IsMouseDown(ImGuiMouseButton_Left);
         Set_Click_Through(Detail->Window, !capture_now);
     }

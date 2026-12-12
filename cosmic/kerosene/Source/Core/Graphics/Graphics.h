@@ -2,6 +2,7 @@
 #define IMGUI_DEFINE_MATH_OPERATORS
 #include <memory>
 #include <d3d11.h>
+#include <dcomp.h>
 #include <imgui/imgui.h>
 #include <imgui/backends/imgui_impl_win32.h>
 #include <imgui/backends/imgui_impl_dx11.h>
@@ -17,7 +18,11 @@ struct detail_t {
 	ID3D11Device* Device = nullptr;
 	ID3D11DeviceContext* DeviceContext = nullptr;
 	ID3D11RenderTargetView* GraphicsTargetView = nullptr;
+       ID3D11ShaderResourceView* GraphicsTargetSrv = nullptr;
 	IDXGISwapChain* SwapChain = nullptr;
+        IDCompositionDevice* DComp = nullptr;
+        IDCompositionTarget* DCompTarget = nullptr;
+        IDCompositionVisual* Visual = nullptr;
 };
 
 class Graphics {
