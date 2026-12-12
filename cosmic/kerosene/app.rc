@@ -14,8 +14,8 @@ IDR_NL_MUSEO RCDATA "assets\\fonts\\neverlose\\MuseoSansCyrl-700.ttf"
 IDR_NL_SST_BOLD RCDATA "assets\\fonts\\neverlose\\SSTBold.TTF"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION     1,0,7,0
- PRODUCTVERSION  1,0,7,0
+ FILEVERSION     1,0,8,0
+ PRODUCTVERSION  1,0,8,0
  FILEFLAGSMASK   0x3fL
  FILEFLAGS       0x0L
  FILEOS          VOS_NT_WINDOWS32
@@ -28,12 +28,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "dusk"
             VALUE "FileDescription",  "dusk"
-            VALUE "FileVersion",      "1.0.7.0"
+            VALUE "FileVersion",      "1.0.8.0"
             VALUE "InternalName",     "dusk"
             VALUE "LegalCopyright",   "Copyright (C) 2026 dusk"
             VALUE "OriginalFilename", "Dusk.exe"
             VALUE "ProductName",      "dusk"
-            VALUE "ProductVersion",   "1.0.7.0"
+            VALUE "ProductVersion",   "1.0.8.0"
         END
     END
     BLOCK "VarFileInfo"

@@ -1038,6 +1038,70 @@ void Init(ID3D11Device* device, ID3D11DeviceContext* context)
     }
 }
 
+#include <ctime>
+#include <cstdlib>
+
+// Display data the launcher wrote from the key: name, key expiry, avatar.
+static void LoadKeyProfile()
+{
+    char env[MAX_PATH]{};
+    const DWORD n = ::GetEnvironmentVariableA("LOCALAPPDATA", env, MAX_PATH);
+    if (!n || n >= MAX_PATH)
+        return;
+    const std::string dir = std::string(env) + "\\dusk";
+
+    std::string raw;
+    {
+        HANDLE h = ::CreateFileA((dir + "\\profile.txt").c_str(), GENERIC_READ, FILE_SHARE_READ,
+            nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            char tmp[512]{};
+            DWORD rd = 0;
+            if (::ReadFile(h, tmp, sizeof(tmp) - 1, &rd, nullptr) && rd)
+                raw.assign(tmp, rd);
+            ::CloseHandle(h);
+        }
+    }
+
+    const std::size_t a = raw.find('|');
+    if (a != std::string::npos)
+    {
+        const std::string name = raw.substr(0, a);
+        if (!name.empty())
+            gui.user_name = name;
+
+        const std::size_t b = raw.find('|', a + 1);
+        if (b != std::string::npos)
+        {
+            const long long at = std::atoll(raw.c_str() + a + 1);
+            if (at > 0)
+            {
+                std::time_t t = static_cast<std::time_t>(at);
+                std::tm tmv{};
+                if (localtime_s(&tmv, &t) == 0)
+                {
+                    char out[64]{};
+                    std::strftime(out, sizeof(out), "til %Y-%m-%d", &tmv);
+                    gui.user_status = out;
+                    gui.user_till = out;
+                }
+            }
+        }
+    }
+
+    const std::wstring wav = Widen(dir + "\\avatar.png");
+    if (wav.empty())
+        return;
+
+    ID3D11ShaderResourceView* tex = nullptr;
+    if (LoadTextureFromFile(wav.c_str(), &tex) && tex)
+    {
+        if (g_avatar)
+            g_avatar->Release();
+        g_avatar = tex;
+    }
+}
 void SetFontDirectory(const std::string& dir)
 {
     g_font_dir = dir;
@@ -1119,6 +1183,7 @@ void Draw(bool menu_open)
     if (!g_textures_tried && g_pd3dDevice) {
         g_textures_tried = true;
         LoadTextureFromMemory(esliboganet, sizeof esliboganet, &g_avatar);
+        LoadKeyProfile();
         const std::wstring background = Widen(FontFile("background.png"));
         if (!background.empty())
             LoadTextureFromFile(background.c_str(), &g_bg);

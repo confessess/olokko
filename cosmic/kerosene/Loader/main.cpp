@@ -199,12 +199,16 @@ namespace {
         SetState(StChecking, "Checking key");
 
         std::string token;
-        const std::wstring keyErr = auth::Validate(g_key, token);
+        auth::Profile prof;
+        const std::wstring keyErr = auth::Validate(g_key, token, prof);
         if (!keyErr.empty())
         {
             SetState(StError, upd::NarrowUtf8(keyErr).c_str());
             return;
         }
+
+        if (auth::SaveProfile(prof))
+            auth::FetchAvatar(prof.avatar_path, upd::RootDir() + L"\\avatar.png");
 
         SetState(StChecking, "Checking for updates");
 

@@ -272,7 +272,7 @@ std::string auth::Hwid()
     return Hex(digest, 32);
 }
 
-std::wstring auth::Validate(const std::string& key, std::string& outToken)
+std::wstring auth::Validate(const std::string& key, std::string& outToken, auth::Profile& outProfile)
 {
     outToken.clear();
     if (key.empty()) return L"No key";
@@ -313,6 +313,14 @@ std::wstring auth::Validate(const std::string& key, std::string& outToken)
 
     outToken = key + "|" + hwid + "|" + nonce + "|" + std::to_string(exp) + "|" +
         JsonStr(response, "sig");
+
+    outProfile.name = JsonStr(response, "name");
+    outProfile.expires_at = JsonNum(response, "expires_at");
+    const long long uid = JsonNum(response, "id");
+    const std::string av = JsonStr(response, "avatar");
+    outProfile.avatar_path = (!av.empty() && uid > 0)
+        ? "/avatars/" + std::to_string(uid) + "/" + av + ".png?size=128"
+        : "/embed/avatars/0.png";
     return {};
 }
 
@@ -340,4 +348,86 @@ std::wstring auth::ResetHwid(const std::string& key, std::string& outHwid, int& 
     left = (int)JsonNum(response, "left");
     outHwid = hwid;
     return {};
+}
+namespace {
+    constexpr wchar_t kCdnHost[] = L"cdn.discordapp.com";
+}
+
+bool auth::SaveProfile(const Profile& p)
+{
+    CreateDirectoryW(upd::RootDir().c_str(), nullptr);
+    const std::wstring path = upd::RootDir() + L"\\profile.txt";
+    const std::string body = p.name + "|" + std::to_string(p.expires_at) + "|" + p.avatar_path;
+
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    DWORD written = 0;
+    const bool ok = WriteFile(h, body.data(), (DWORD)body.size(), &written, nullptr) &&
+        written == body.size();
+    CloseHandle(h);
+    return ok;
+}
+
+bool auth::FetchAvatar(const std::string& path, const std::wstring& dest)
+{
+    if (path.empty()) return false;
+
+    HINTERNET s = WinHttpOpen(L"dusk-launcher/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!s) return false;
+
+    DWORD prot = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+    WinHttpSetOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &prot, sizeof(prot));
+    WinHttpSetTimeouts(s, 5000, 5000, 10000, 10000);
+
+    HINTERNET c = WinHttpConnect(s, kCdnHost, INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (!c) { WinHttpCloseHandle(s); return false; }
+
+    const std::wstring wp = Widen(path);
+    HINTERNET r = WinHttpOpenRequest(c, L"GET", wp.c_str(), nullptr, WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (!r) { WinHttpCloseHandle(c); WinHttpCloseHandle(s); return false; }
+
+    bool ok = WinHttpSendRequest(r, WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0) &&
+        WinHttpReceiveResponse(r, nullptr);
+
+    DWORD status = 0;
+    if (ok)
+    {
+        DWORD len = sizeof(status);
+        WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX, &status, &len, WINHTTP_NO_HEADER_INDEX);
+        ok = status == 200;
+    }
+
+    std::string bytes;
+    if (ok)
+    {
+        std::vector<char> buf(8192);
+        for (;;)
+        {
+            DWORD rd = 0;
+            if (!WinHttpReadData(r, buf.data(), (DWORD)buf.size(), &rd) || rd == 0) break;
+            bytes.append(buf.data(), rd);
+            if (bytes.size() > (2u << 20)) break;
+        }
+        ok = !bytes.empty();
+    }
+
+    WinHttpCloseHandle(r);
+    WinHttpCloseHandle(c);
+    WinHttpCloseHandle(s);
+    if (!ok) return false;
+
+    HANDLE f = CreateFileW(dest.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+
+    DWORD written = 0;
+    const bool w = WriteFile(f, bytes.data(), (DWORD)bytes.size(), &written, nullptr) &&
+        written == bytes.size();
+    CloseHandle(f);
+    return w;
 }
