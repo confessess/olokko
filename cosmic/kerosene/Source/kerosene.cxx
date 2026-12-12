@@ -101,7 +101,7 @@
 namespace {
 
     // Dev machines allowed to run without a launcher token.
-    const char* kDevHwid[8] = {
+    const char* kDevHwid[16] = {
         "5e365138056da9764cb2f4a76f307a5663dc51d0546339f5be254232e6827e7a",
     };
 
@@ -127,7 +127,7 @@ namespace {
         for (const char* d : kDevHwid)
         {
             if (!d) break;
-            if (hwid == d) return true;
+            if (_stricmp(hwid.c_str(), d) == 0) return true;
         }
         return false;
     }
@@ -518,7 +518,7 @@ namespace {
     {
         const std::string self = Gate_Hwid();
 
-        if (false && Gate_IsDev(self))
+        if (Gate_IsDev(self))
         {
             Gate_SetLeft(60LL * 60 * 24 * 365);
             return true;
