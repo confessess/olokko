@@ -1,3 +1,8 @@
+# SHA-256 of the PE .text section.
+# This is the ATTEST hash and belongs in builds.sha only.
+# It is NOT the value for meta.sha256 - that is the SHA-256 of the whole package.zip,
+# because the launcher verifies the downloaded zip against it (Loader/update.cpp:426).
+
 param([Parameter(Mandatory)][string]$Exe)
 $b  = [IO.File]::ReadAllBytes((Resolve-Path $Exe))
 $pe = [BitConverter]::ToInt32($b, 0x3C)

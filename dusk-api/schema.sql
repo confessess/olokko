@@ -13,6 +13,9 @@ CREATE TABLE IF NOT EXISTS keys (
 
 CREATE INDEX IF NOT EXISTS idx_keys_hwid ON keys(hwid);
 
+-- meta.sha256 is the SHA-256 of the whole package.zip (the launcher verifies the
+-- download against it). builds.sha below is the .text-section hash used for attest.
+-- Two different hashes - do not cross them.
 CREATE TABLE IF NOT EXISTS meta (
   k      TEXT PRIMARY KEY,
   v      TEXT NOT NULL,
